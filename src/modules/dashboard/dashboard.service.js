@@ -384,15 +384,20 @@ async function getIntradayActivity(organizationId, employeeId = null, teamId = n
         }
     });
 
-    // Format for Recharts
+    // Format for Recharts - 2-hour aggregate buckets (08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00)
     const result = [];
-    for (let i = 8; i <= 20; i += 2) { // 8 AM to 8 PM roughly
+    for (let i = 8; i <= 20; i += 2) {
+        const activeSec = (hourlyData[i]?.active || 0) + (hourlyData[i + 1]?.active || 0);
+        const idleSec = (hourlyData[i]?.idle || 0) + (hourlyData[i + 1]?.idle || 0);
+        const breakSec = (hourlyData[i]?.break || 0) + (hourlyData[i + 1]?.break || 0);
+        const manualSec = (hourlyData[i]?.manual || 0) + (hourlyData[i + 1]?.manual || 0);
+
         result.push({
             name: `${i.toString().padStart(2, '0')}:00`,
-            active: Number((hourlyData[i].active / 3600).toFixed(2)),
-            idle: Number((hourlyData[i].idle / 3600).toFixed(2)),
-            break: Number((hourlyData[i].break / 3600).toFixed(2)),
-            manual: Number((hourlyData[i].manual / 3600).toFixed(2)),
+            active: Number((activeSec / 3600).toFixed(2)),
+            idle: Number((idleSec / 3600).toFixed(2)),
+            break: Number((breakSec / 3600).toFixed(2)),
+            manual: Number((manualSec / 3600).toFixed(2)),
         });
     }
 
@@ -641,6 +646,10 @@ const getManagerDashboard = async (organizationId, teamId, startDate = null, end
 };
 
 const getEmployeeDashboard = async (organizationId, employeeId, startDate = null, endDate = null, compareStartDate = null, compareEndDate = null) => {
+    if (!employeeId) {
+        throw new Error('Employee ID is required for employee dashboard');
+    }
+
     const [activityLogs, attendanceList, tasks, screenshots] = await Promise.all([
         prisma.activityLog.findMany({
             where: { organizationId, employeeId },
@@ -681,7 +690,8 @@ const getEmployeeDashboard = async (organizationId, employeeId, startDate = null
         productivityScore: summary.utilization,
         summary,
         intradayActivity,
-        // RBAC: Empty peer data for Employees
+        // RBAC: Empty peer/manager/admin data for Employees
+        employees: [],
         topProductive: [],
         topUnproductive: [],
         teams: [],

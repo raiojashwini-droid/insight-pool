@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const bcrypt = require('bcrypt');
 const prisma = require('../../config/db');
-const { getIO } = require('../../socket/server');
+const { getIO, updateSessionStatus } = require('../../socket/server');
 const { getOrganizationId } = require('../../utils/orgId');
 
 const invitationService = require('../auth/invitation.service');
@@ -612,7 +612,7 @@ const handleIdleActivity = async (req, res) => {
                 });
             }
         } else if (status === 'IDLE') {
-            // 10-min idle threshold reached
+            // Dynamic Inactivity / Idle threshold reached (3-min threshold)
             const parsedStartTime = idleStartTime
                 ? new Date(idleStartTime)
                 : new Date(now.getTime() - parsedIdleDuration * 1000);
@@ -623,6 +623,8 @@ const handleIdleActivity = async (req, res) => {
                 orderBy: { createdAt: 'desc' }
             });
 
+            const isFirstIdleNotification = !openSession;
+
             if (!openSession) {
                 openSession = await prisma.idleSession.create({
                     data: {
@@ -632,12 +634,21 @@ const handleIdleActivity = async (req, res) => {
                         lastActivityAt: employee.lastActiveAt || parsedStartTime,
                         idleStartTime: parsedStartTime,
                         idleDuration: parsedIdleDuration,
-                        notificationType: 'IDLE_ALERT_10MIN',
+                        notificationType: 'IDLE_ALERT',
                         notificationSentAt: now,
                         agentConnectionStatus: 'CONNECTED',
                         source: effectiveSource
                     }
                 });
+            } else {
+                // Update ongoing idle session duration without creating duplicate alert records
+                await prisma.idleSession.update({
+                    where: { id: openSession.id },
+                    data: {
+                        idleDuration: parsedIdleDuration,
+                        lastActivityAt: employee.lastActiveAt || parsedStartTime
+                    }
+                }).catch(() => {});
             }
 
             // 2. Update Employee status in DB
@@ -649,75 +660,94 @@ const handleIdleActivity = async (req, res) => {
                 }
             });
 
-            // 3. Save in ActivityLog for timesheet compatibility
-            await prisma.activityLog.create({
-                data: {
-                    activityType: 'IDLE',
-                    productivity: 'UNPRODUCTIVE',
-                    duration: parsedIdleDuration,
-                    timestamp: timestamp ? new Date(timestamp) : now,
-                    appWebsite: 'Away from Computer (Idle)',
+            // Calculate actual dynamic idle duration in minutes
+            const actualIdleMinutes = Math.max(1, Math.round(parsedIdleDuration / 60));
+            const realInactivityMsg = `Employee ${employee.fullName} has been inactive for ${actualIdleMinutes} ${actualIdleMinutes === 1 ? 'minute' : 'minutes'}.`;
+
+            // Cooldown check: Prevent duplicate spam alerts for same employee within 15 minutes
+            const recentIdleAlert = await prisma.alertLog.findFirst({
+                where: {
                     employeeId,
-                    taskId: validTaskIdForDb,
-                    organizationId
-                }
+                    ruleType: 'IDLE_TIMEOUT',
+                    createdAt: { gte: new Date(now.getTime() - 15 * 60 * 1000) }
+                },
+                orderBy: { createdAt: 'desc' }
             });
 
-            // 4. Log Alert in AlertLog
+            const shouldCreateAlert = isFirstIdleNotification && !recentIdleAlert;
+
             let alertRecord = null;
-            try {
-                alertRecord = await prisma.alertLog.create({
+            if (shouldCreateAlert) {
+                // 3. Save in ActivityLog for timesheet compatibility (once on initial entry)
+                await prisma.activityLog.create({
                     data: {
-                        organizationId,
+                        activityType: 'IDLE',
+                        productivity: 'UNPRODUCTIVE',
+                        duration: parsedIdleDuration,
+                        timestamp: timestamp ? new Date(timestamp) : now,
+                        appWebsite: 'Away from Computer (Idle)',
                         employeeId,
-                        ruleType: 'IDLE_TIMEOUT',
-                        trigger: '10_MIN_INACTIVITY',
-                        severity: 'warning',
-                        message: `Employee ${employee.fullName} has been inactive for 10 minutes.`,
-                        metadata: JSON.stringify({
-                            idleDuration: parsedIdleDuration,
-                            idleStartTime: parsedStartTime,
-                            lastActivityAt: employee.lastActiveAt || parsedStartTime,
-                            source: effectiveSource
-                        })
+                        taskId: validTaskIdForDb,
+                        organizationId
                     }
                 });
-            } catch (alertErr) {
-                console.error('[AgentController] Error creating AlertLog:', alertErr.message);
-            }
 
-            // 5. Find assigned Manager or Admin for Email Alert
-            let manager = null;
-            if (employee.teamId) {
-                manager = await prisma.employee.findFirst({
-                    where: { teamId: employee.teamId, role: 'MANAGER' }
-                });
-            }
-            if (!manager) {
-                manager = await prisma.employee.findFirst({
-                    where: { organizationId, role: 'MANAGER' }
-                });
-            }
-            if (!manager) {
-                const adminUser = await prisma.user.findFirst({
-                    where: { role: 'ADMIN' }
-                });
-                if (adminUser) {
-                    manager = { fullName: adminUser.name || 'Administrator', email: adminUser.email };
+                // 4. Log Alert in AlertLog (once per session with dynamic real message)
+                try {
+                    alertRecord = await prisma.alertLog.create({
+                        data: {
+                            organizationId,
+                            employeeId,
+                            ruleType: 'IDLE_TIMEOUT',
+                            trigger: `${actualIdleMinutes}_MIN_INACTIVITY`,
+                            severity: 'warning',
+                            message: realInactivityMsg,
+                            metadata: JSON.stringify({
+                                idleDuration: parsedIdleDuration,
+                                idleMinutes: actualIdleMinutes,
+                                idleStartTime: parsedStartTime,
+                                lastActivityAt: employee.lastActiveAt || parsedStartTime,
+                                source: effectiveSource
+                            })
+                        }
+                    });
+                } catch (alertErr) {
+                    console.error('[AgentController] Error creating AlertLog:', alertErr.message);
                 }
-            }
 
-            // 6. Send Email Notification via Nodemailer
-            try {
-                emailResult = await sendIdleAlertEmail({
-                    employee,
-                    manager,
-                    idleDuration: parsedIdleDuration,
-                    taskId: validatedTaskId,
-                    timestamp: timestamp || now.toISOString()
-                });
-            } catch (emailErr) {
-                console.error('[AgentController] Error sending idle notification email:', emailErr.message);
+                // 5. Find assigned Manager or Admin for Email Alert
+                let manager = null;
+                if (employee.teamId) {
+                    manager = await prisma.employee.findFirst({
+                        where: { teamId: employee.teamId, role: 'MANAGER' }
+                    });
+                }
+                if (!manager) {
+                    manager = await prisma.employee.findFirst({
+                        where: { organizationId, role: 'MANAGER' }
+                    });
+                }
+                if (!manager) {
+                    const adminUser = await prisma.user.findFirst({
+                        where: { role: 'ADMIN' }
+                    });
+                    if (adminUser) {
+                        manager = { fullName: adminUser.name || 'Administrator', email: adminUser.email };
+                    }
+                }
+
+                // 6. Send Email Notification via Nodemailer
+                try {
+                    emailResult = await sendIdleAlertEmail({
+                        employee,
+                        manager,
+                        idleDuration: parsedIdleDuration,
+                        taskId: validatedTaskId,
+                        timestamp: timestamp || now.toISOString()
+                    });
+                } catch (emailErr) {
+                    console.error('[AgentController] Error sending idle notification email:', emailErr.message);
+                }
             }
 
             // 7. Emit Socket.IO real-time events to update Admin Dashboard
@@ -736,34 +766,37 @@ const handleIdleActivity = async (req, res) => {
                     taskId: validatedTaskId,
                     timestamp: now
                 });
-                io.to(room).emit('alert:idle', {
-                    employeeId,
-                    employeeName: employee.fullName,
-                    idleDuration: parsedIdleDuration,
-                    idleStartTime: parsedStartTime,
-                    managerEmail: manager?.email || null,
-                    timestamp: now
-                });
-                io.to(room).emit('alert:new', {
-                    id: alertRecord?.id || `idle-${Date.now()}`,
-                    employeeId,
-                    employeeName: employee.fullName,
-                    title: 'Employee Inactivity Alert',
-                    message: `Employee ${employee.fullName} has been inactive for 10 minutes.`,
-                    severity: 'warning',
-                    ruleType: 'IDLE_TIMEOUT',
-                    trigger: '10_MIN_INACTIVITY',
-                    idleDuration: parsedIdleDuration,
-                    createdAt: now
-                });
-                io.to(room).emit('admin:idle_alert', {
-                    employeeId,
-                    employeeName: employee.fullName,
-                    idleDuration: parsedIdleDuration,
-                    idleStartTime: parsedStartTime,
-                    lastActivityAt: employee.lastActiveAt || parsedStartTime,
-                    status: 'IDLE'
-                });
+
+                if (shouldCreateAlert) {
+                    io.to(room).emit('alert:idle', {
+                        employeeId,
+                        employeeName: employee.fullName,
+                        idleDuration: parsedIdleDuration,
+                        idleStartTime: parsedStartTime,
+                        managerEmail: manager?.email || null,
+                        timestamp: now
+                    });
+                    io.to(room).emit('alert:new', {
+                        id: alertRecord?.id || `idle-${Date.now()}`,
+                        employeeId,
+                        employeeName: employee.fullName,
+                        title: 'Employee Inactivity Alert',
+                        message: realInactivityMsg,
+                        severity: 'warning',
+                        ruleType: 'IDLE_TIMEOUT',
+                        trigger: `${actualIdleMinutes}_MIN_INACTIVITY`,
+                        idleDuration: parsedIdleDuration,
+                        createdAt: now
+                    });
+                    io.to(room).emit('admin:idle_alert', {
+                        employeeId,
+                        employeeName: employee.fullName,
+                        idleDuration: parsedIdleDuration,
+                        idleStartTime: parsedStartTime,
+                        lastActivityAt: employee.lastActiveAt || parsedStartTime,
+                        status: 'IDLE'
+                    });
+                }
             }
 
             console.log(`[AgentController] IDLE event recorded for ${employee.fullName} (${parsedIdleDuration}s). Alert email sent: ${emailResult?.sent ? 'Yes' : 'Simulated'}`);
@@ -905,6 +938,9 @@ const handleIdleResponse = async (req, res) => {
                 where: { id: employeeId },
                 data: { status: 'BREAK' }
             });
+            if (typeof updateSessionStatus === 'function') {
+                updateSessionStatus(employeeId, 'BREAK');
+            }
             if (io && room) {
                 io.to(room).emit('employee:status', { employeeId, status: 'break' });
             }
@@ -913,6 +949,9 @@ const handleIdleResponse = async (req, res) => {
                 where: { id: employeeId },
                 data: { status: 'ACTIVE', lastActiveAt: now, idleStartTime: null }
             });
+            if (typeof updateSessionStatus === 'function') {
+                updateSessionStatus(employeeId, 'ONLINE');
+            }
             if (io && room) {
                 io.to(room).emit('employee:status', { employeeId, status: 'online', lastActiveAt: now });
                 io.to(room).emit('employee:idle_resumed', {
