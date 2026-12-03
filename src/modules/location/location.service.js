@@ -66,9 +66,43 @@ const trackLocation = async (data) => {
 /**
  * Get location history for an employee.
  */
-const getLocationHistory = async (employeeId, limit = 100) => {
+const getLocationHistory = async (employeeId, organizationId, scope = {}, limit = 100) => {
+    if (!employeeId) {
+        const err = new Error('Employee ID is required');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    if (scope.role === 'EMPLOYEE' && employeeId !== scope.employeeId) {
+        const err = new Error('Access denied: You can only view your own location history');
+        err.statusCode = 403;
+        throw err;
+    }
+
+    const employee = await prisma.employee.findUnique({
+        where: { id: employeeId },
+        select: { id: true, organizationId: true, teamId: true },
+    });
+
+    if (!employee || (organizationId && employee.organizationId !== organizationId)) {
+        const err = new Error('Employee not found in this organization');
+        err.statusCode = 404;
+        throw err;
+    }
+
+    if (scope.role === 'MANAGER' && (!scope.teamId || employee.teamId !== scope.teamId)) {
+        const err = new Error('Access denied: Employee is outside your team');
+        err.statusCode = 403;
+        throw err;
+    }
+
+    const where = { employeeId };
+    if (organizationId) {
+        where.organizationId = organizationId;
+    }
+
     return prisma.locationLog.findMany({
-        where: { employeeId },
+        where,
         orderBy: { createdAt: 'desc' },
         take: limit
     });
@@ -78,14 +112,23 @@ const getLocationHistory = async (employeeId, limit = 100) => {
  * Get the latest known location for all employees in an organization.
  * Used for the Live Location Tracking map.
  */
-const getLiveLocations = async (organizationId) => {
-    // 1. Get all active employees in the organization
+const getLiveLocations = async (organizationId, scope = {}) => {
+    if (scope.role === 'MANAGER' && !scope.teamId) {
+        return [];
+    }
+
+    // 1. Get all active employees in the organization (team-scoped for Manager)
+    const where = {
+        organizationId,
+        role: 'EMPLOYEE',
+        status: { notIn: ['DEACTIVATED', 'MERGED'] }
+    };
+    if (scope.teamId) {
+        where.teamId = scope.teamId;
+    }
+
     const employees = await prisma.employee.findMany({
-        where: { 
-            organizationId,
-            role: 'EMPLOYEE',
-            status: { notIn: ['DEACTIVATED', 'MERGED'] }
-        },
+        where,
         select: {
             id: true,
             fullName: true,

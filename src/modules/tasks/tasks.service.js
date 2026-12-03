@@ -149,23 +149,6 @@ class TasksService {
             orderBy: { createdAt: 'desc' }
         });
 
-        const taskIds = tasks.map(t => t.id);
-        let historyLogs = [];
-        if (taskIds.length > 0) {
-            try {
-                historyLogs = await prisma.$queryRawUnsafe(
-                    `SELECT taskId, SUM(durationSeconds) as totalHistSecs FROM task_status_history WHERE taskId IN (${taskIds.map(() => '?').join(',')}) GROUP BY taskId`,
-                    ...taskIds
-                );
-            } catch (e) {
-                // ignore
-            }
-        }
-        const historyMap = {};
-        (historyLogs || []).forEach(h => {
-            historyMap[h.taskId] = Number(h.totalHistSecs) || 0;
-        });
-
         return tasks.map(task => {
             // 1. Task time logs (including live running timer!)
             let timeLogsSec = (task.timeLogs || []).reduce((acc, log) => {
@@ -182,38 +165,7 @@ class TasksService {
             // 3. Task project time logs
             let projectTimeLogsSec = (task.project_time_logs || []).reduce((acc, log) => acc + (log.duration || 0), 0);
 
-            // 4. Task status transition history
-            let historySec = historyMap[task.id] || 0;
-
-            let actualSeconds = timeLogsSec + activityLogsSec + projectTimeLogsSec + historySec;
-
-            // 5. Dynamic fallback if no explicit task timer logs exist yet:
-            // If the task has an assigned employee who has logged attendance/activity, attribute realistic work time
-            if (actualSeconds === 0 && task.employee) {
-                let empWorkSecs = (task.employee.attendance || []).reduce((sum, att) => {
-                    let dur = att.duration || 0;
-                    if (!dur && att.clockIn && !att.clockOut) {
-                        dur = Math.max(0, Math.floor((Date.now() - new Date(att.clockIn).getTime()) / 1000));
-                    } else if (!dur && att.clockIn && att.clockOut) {
-                        dur = Math.max(0, Math.floor((new Date(att.clockOut).getTime() - new Date(att.clockIn).getTime()) / 1000));
-                    }
-                    return sum + dur;
-                }, 0);
-
-                if (empWorkSecs === 0) {
-                    empWorkSecs = (task.employee.activityLogs || []).reduce((sum, al) => sum + (al.duration || 0), 0);
-                }
-
-                if (empWorkSecs > 0) {
-                    if (task.status === 'FINALIZED') {
-                        actualSeconds = Math.min(empWorkSecs, Math.max(3600, Math.round(empWorkSecs * 0.6)));
-                    } else if (task.status === 'IN_OPERATIONS' || task.status === 'QUALITY_ASSURANCE') {
-                        actualSeconds = Math.round(empWorkSecs * 0.4);
-                    } else {
-                        actualSeconds = Math.min(1800, Math.round(empWorkSecs * 0.1));
-                    }
-                }
-            }
+            let actualSeconds = timeLogsSec + activityLogsSec + projectTimeLogsSec;
 
             // Friendly formatted time display (e.g. "1h 30m", "45m", "0h")
             let timeSpent = '0h';

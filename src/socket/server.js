@@ -245,12 +245,31 @@ const initSocketServer = (server) => {
         // ─── WebRTC Live Monitoring Events ───────────────────────────────────
         
         // 1. Admin requests to view live: Admin -> Employee (Broadcasting to all sessions of this employee)
-        socket.on('live:request', ({ employeeId }) => {
+        socket.on('live:request', async ({ employeeId: targetEmpId }) => {
             if (role !== 'ADMIN' && role !== 'MANAGER') return;
-            
+            if (!targetEmpId || !organizationId) return;
+            const emp = await prisma.employee.findFirst({
+                where: { id: targetEmpId, organizationId },
+                select: { id: true }
+            }).catch(() => null);
+            if (!emp) return;
+
             // Emit to the entire employee room so that any active tracker session can respond
-            io.to(`employee_${employeeId}`).emit('live:request', { requesterId: socket.id });
-            logger.info(`Live request from ${socket.id} to employee room employee_${employeeId}`);
+            io.to(`employee_${targetEmpId}`).emit('live:request', { requesterId: socket.id });
+            logger.info(`Live request from ${socket.id} to employee room employee_${targetEmpId}`);
+        });
+
+        // 1b. Admin stops viewing live screen
+        socket.on('live:stop', async ({ employeeId: targetEmpId }) => {
+            if (role !== 'ADMIN' && role !== 'MANAGER') return;
+            if (!targetEmpId || !organizationId) return;
+            const emp = await prisma.employee.findFirst({
+                where: { id: targetEmpId, organizationId },
+                select: { id: true }
+            }).catch(() => null);
+            if (!emp) return;
+
+            io.to(`employee_${targetEmpId}`).emit('live:stop', { requesterId: socket.id });
         });
 
         // 2. Employee sends offer: Employee -> Requester (Admin)
@@ -293,13 +312,31 @@ const initSocketServer = (server) => {
             }
         });
 
-        socket.on('disconnect', () => {
+        socket.on('disconnect', async () => {
             logger.info(`Socket disconnected: ${socket.id}`);
             
             if (employeeId) {
                 const session = liveSessions.get(employeeId);
                 if (session && session.socketId === socket.id) {
                     liveSessions.delete(employeeId);
+
+                    // Do not mark OFFLINE if employee still has another active socket (e.g. desktop agent + browser tab)
+                    // or has an open attendance session (clock-out / stale sweep handles offline transition cleanly).
+                    try {
+                        const remainingSockets = await io.in(`employee_${employeeId}`).fetchSockets();
+                        if (remainingSockets.length > 0) {
+                            return;
+                        }
+                        const openAttendance = await prisma.attendance.findFirst({
+                            where: { employeeId, clockOut: null },
+                            select: { id: true }
+                        });
+                        if (openAttendance) {
+                            return;
+                        }
+                    } catch (e) {
+                        // Fall through to status check
+                    }
                     
                     // Guard: Don't emit OFFLINE if already DEACTIVATED
                     if (session.status !== 'DEACTIVATED') {
@@ -308,8 +345,6 @@ const initSocketServer = (server) => {
                             status: 'OFFLINE'
                         });
                     }
-
-                    // Clock-out is handled by 10-minute agent silence (attendanceSession sweep), not socket disconnect
                 }
             }
         });

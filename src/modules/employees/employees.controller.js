@@ -57,9 +57,11 @@ const getEmployees = async (req, res, next) => {
                 email: emp.email,
                 team: emp.team ? emp.team.name : 'Unassigned',
                 location: locationDisplay,
+                rawLocation: emp.location,
                 liveLocation,
                 workMode,
                 status: emp.status.toLowerCase(),
+                accountStatus: emp.accountStatus || emp.status.toLowerCase(),
                 avatar: emp.avatar || `https://ui-avatars.com/api/?name=${encodeURIComponent(emp.fullName)}&background=random`,
                 role: emp.role,
                 organizationId: emp.organizationId,
@@ -184,10 +186,20 @@ const updateEmployee = async (req, res, next) => {
         const employee = await employeesService.updateEmployee(id, validatedData);
         
         // Map to industry/insightful format for frontend consistency
+        const WORK_MODES = ['Remote', 'Office', 'Hybrid'];
+        const workMode = employee.workMode || (WORK_MODES.includes(employee.location) ? employee.location : 'Remote');
+        const liveLocation = employee.location && !WORK_MODES.includes(employee.location) ? employee.location : null;
+        const locationDisplay = `${liveLocation || '—'} (${workMode})`;
+
         const formattedEmployee = {
             ...employee,
             name: employee.fullName,
+            team: employee.team ? employee.team.name : 'Unassigned',
+            location: locationDisplay,
+            rawLocation: employee.location,
+            workMode,
             status: employee.status.toLowerCase(),
+            accountStatus: employee.status.toLowerCase(),
             avatar: employee.avatar || `https://ui-avatars.com/api/?name=${encodeURIComponent(employee.fullName)}&background=random`
         };
 

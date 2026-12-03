@@ -25,6 +25,9 @@ model User {
 model Organization {
   id                      String                   @id @default(uuid())
   legalName               String
+  companyEmail            String?
+  companyFunction         String?
+  logoUrl                 String?                  @db.Text
   workspaceId             String                   @unique @default(uuid())
   industry                String?
   organizationSize        String?
@@ -118,6 +121,7 @@ model Employee {
   avatar             String?             @db.Text
   teamId             String?
   organizationId     String
+  workZoneId         String?
   trackingSettingId  String?
   createdAt          DateTime            @default(now())
   updatedAt          DateTime            @updatedAt
@@ -135,6 +139,7 @@ model Employee {
   auditLogs          AuditLog[]
   organization       Organization        @relation(fields: [organizationId], references: [id])
   team               Team?               @relation(fields: [teamId], references: [id])
+  workZone           WorkZone?           @relation(fields: [workZoneId], references: [id])
   trackingSetting    TrackingSetting?    @relation(fields: [trackingSettingId], references: [id])
   goalStakeholders   GoalStakeholder[]
   liveActivities     LiveActivity[]
@@ -238,17 +243,29 @@ model Task {
 }
 
 model Attendance {
-  id             String       @id @default(uuid())
-  date           DateTime     @db.Date
-  clockIn        DateTime
-  clockOut       DateTime?
-  status         String       @default("PRESENT")
-  late           Boolean      @default(false)
-  duration       Int          @default(0)
-  employeeId     String
-  organizationId String
-  createdAt      DateTime     @default(now())
-  updatedAt      DateTime     @updatedAt
+  id                     String       @id @default(uuid())
+  date                   DateTime     @db.Date
+  clockIn                DateTime
+  clockOut               DateTime?
+  status                 String       @default("PRESENT")
+  late                   Boolean      @default(false)
+  duration               Int          @default(0)
+  clockInLatitude         Float?
+  clockInLongitude        Float?
+  clockInLocationAccuracy Float?
+  clockInLocationAt       DateTime?
+  clockInLocationStatus   String?
+  clockInGeofenceStatus   String?
+  clockInDistanceMeters   Float?
+  clockOutLatitude        Float?
+  clockOutLongitude       Float?
+  clockOutLocationAccuracy Float?
+  clockOutLocationAt      DateTime?
+  clockOutLocationStatus  String?
+  employeeId             String
+  organizationId         String
+  createdAt              DateTime     @default(now())
+  updatedAt              DateTime     @updatedAt
   employee       Employee     @relation(fields: [employeeId], references: [id])
   organization   Organization @relation(fields: [organizationId], references: [id])
 
@@ -359,11 +376,13 @@ model WorkZone {
   organizationId String
   name           String
   type           String       @default("Office")
+  address        String?
   latitude       Float
   longitude      Float
   radius         Float        @default(100)
   createdAt      DateTime     @default(now())
   organization   Organization @relation(fields: [organizationId], references: [id])
+  employees      Employee[]
 
   @@index([organizationId], map: "work_zones_organizationId_fkey")
   @@map("work_zones")

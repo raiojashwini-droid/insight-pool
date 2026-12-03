@@ -31,21 +31,30 @@ const track = async (req, res) => {
 
 const getHistory = async (req, res) => {
     try {
-        const { id } = req.params;
-        const history = await locationService.getLocationHistory(id);
+        const targetEmployeeId = req.params.id || req.params.employeeId;
+        const organizationId = await getOrganizationId(req);
+        const scope = {
+            role: req.user.role,
+            teamId: req.user.teamId,
+            employeeId: req.user.employeeId,
+        };
+        const history = await locationService.getLocationHistory(targetEmployeeId, organizationId, scope);
         return successResponse(res, history, 'Location history retrieved');
     } catch (error) {
-        return errorResponse(res, error.message);
+        return errorResponse(res, error.message, error.statusCode || 400);
     }
 };
 
 const getLive = async (req, res) => {
     try {
         const organizationId = await getOrganizationId(req);
-        const liveLocations = await locationService.getLiveLocations(organizationId);
+        const scope = req.user.role === 'MANAGER'
+            ? { role: 'MANAGER', teamId: req.user.teamId }
+            : {};
+        const liveLocations = await locationService.getLiveLocations(organizationId, scope);
         return successResponse(res, liveLocations, 'Live locations retrieved successfully');
     } catch (error) {
-        return errorResponse(res, error.message);
+        return errorResponse(res, error.message, error.statusCode || 400);
     }
 };
 

@@ -1,6 +1,50 @@
 const prisma = require('../../config/db');
 const bcrypt = require('bcrypt');
 
+async function resolveEmployeeWorkLocation(data, organizationId) {
+    const requestedMode = data.workMode;
+    const requestedZoneId = data.workZoneId;
+
+    if (requestedMode === 'Remote') {
+        return {
+            workMode: 'Remote',
+            location: 'Remote',
+            workZoneId: null,
+        };
+    }
+
+    if (requestedZoneId) {
+        const zone = await prisma.workZone.findUnique({ where: { id: requestedZoneId } });
+        if (!zone || zone.organizationId !== organizationId) {
+            const err = new Error('Selected office/branch does not belong to your organization');
+            err.statusCode = 400;
+            throw err;
+        }
+        return {
+            workMode: requestedMode || zone.type || 'Office',
+            location: zone.name,
+            workZoneId: zone.id,
+        };
+    }
+
+    if (requestedMode === 'Office' || requestedMode === 'Branch') {
+        return {
+            workMode: requestedMode,
+            location: data.location || requestedMode,
+            workZoneId: null,
+        };
+    }
+
+    const fallbackLoc = data.location || 'Remote';
+    const lower = fallbackLoc.toLowerCase();
+    const inferredMode = lower.includes('office') ? 'Office' : lower.includes('branch') ? 'Branch' : lower.includes('hybrid') ? 'Hybrid' : 'Remote';
+    return {
+        workMode: inferredMode,
+        location: fallbackLoc,
+        workZoneId: null,
+    };
+}
+
 /**
  * Get all employees for an organization with optional filtering
  */
@@ -17,6 +61,7 @@ const getEmployees = async (organizationId, filter = {}) => {
         },
         include: {
             team: true,
+            workZone: true,
             user: {
                 select: {
                     id: true,
@@ -108,7 +153,12 @@ const getEmployees = async (organizationId, filter = {}) => {
 
         // Accurate attendance & live presence determination
         const openAttendance = (emp.attendance || []).find(a => a.clockIn && !a.clockOut);
+        const hasTodayAttendance = (emp.attendance || []).some(a => {
+            const d = a.clockIn ? new Date(a.clockIn) : (a.date ? new Date(a.date) : null);
+            return d && d >= todayStart && d <= todayEnd;
+        });
         const isClockedIn = !!openAttendance;
+        const isPresentToday = hasTodayAttendance || isClockedIn;
         const isOnBreak = openAttendance ? (openAttendance.isOnBreak === true || emp.status === 'BREAK') : false;
         const isIdle = openAttendance ? (emp.status === 'IDLE' || emp.status === 'AFK') : false;
         const isOnline = isClockedIn && !isOnBreak && !isIdle;
@@ -160,6 +210,7 @@ const getEmployees = async (organizationId, filter = {}) => {
             status: liveStatus,
             accountStatus: (emp.status || 'active').toLowerCase(),
             isClockedIn,
+            isPresentToday,
             isOnline,
             isOnBreak,
             isIdle,
@@ -170,7 +221,10 @@ const getEmployees = async (organizationId, filter = {}) => {
             computerActivityHours,
             activeApp,
             activeWindow: activeWindow || (isOnline ? 'Active Session' : 'No recent activity'),
-            location: cleanLoc || 'Remote'
+            location: cleanLoc || 'Remote',
+            workMode: emp.workMode || 'Remote',
+            workZoneId: emp.workZoneId || null,
+            workZone: emp.workZone || null
         };
     });
 };
@@ -183,6 +237,7 @@ const getEmployeeById = async (id) => {
         where: { id },
         include: {
             team: true,
+            workZone: true,
             user: {
                 select: {
                     id: true,
@@ -239,7 +294,7 @@ const inviteEmployee = async (data) => {
         });
     }
 
-    const workMode = data.location || 'Remote';
+    const resolvedLoc = await resolveEmployeeWorkLocation(data, data.organizationId);
     const status = data.status || (data.password ? 'ACTIVE' : 'INVITED');
 
     const employee = await prisma.employee.create({
@@ -248,8 +303,9 @@ const inviteEmployee = async (data) => {
             email: data.email,
             organizationId: data.organizationId,
             teamId,
-            workMode,
-            location: data.location || 'Remote',
+            workMode: resolvedLoc.workMode,
+            location: resolvedLoc.location,
+            workZoneId: resolvedLoc.workZoneId,
             computerType: data.computerType || 'PERSONAL',
             trackingSettingId: trackingSetting?.id,
             role: data.role || 'EMPLOYEE',
@@ -259,6 +315,7 @@ const inviteEmployee = async (data) => {
         },
         include: {
             team: true,
+            workZone: true,
             user: true
         }
     });
@@ -296,6 +353,19 @@ const updateEmployee = async (id, data) => {
     // Filter and prepare employee update data
     const updateData = {};
     if (employeeData.fullName !== undefined) updateData.fullName = employeeData.fullName;
+
+    if (employeeData.email !== undefined && employeeData.email.trim() !== '') {
+        const normalizedEmail = employeeData.email.trim().toLowerCase();
+        const existingEmail = await prisma.employee.findFirst({
+            where: { email: normalizedEmail, id: { not: id } }
+        });
+        if (existingEmail) {
+            const error = new Error(`Employee with email "${normalizedEmail}" already exists.`);
+            error.statusCode = 409;
+            throw error;
+        }
+        updateData.email = normalizedEmail;
+    }
     
     // Sanitize teamId: if empty string, none, or invalid, set to null to avoid foreign key failure
     if (employeeData.teamId !== undefined) {
@@ -307,12 +377,14 @@ const updateEmployee = async (id, data) => {
         }
     }
 
-    if (employeeData.location !== undefined) {
-        updateData.location = employeeData.location;
-        const cleanLoc = (employeeData.location || '').toLowerCase();
-        if (cleanLoc.includes('office')) updateData.workMode = 'Office';
-        else if (cleanLoc.includes('remote')) updateData.workMode = 'Remote';
-        else if (cleanLoc.includes('hybrid')) updateData.workMode = 'Hybrid';
+    if (employeeData.workMode !== undefined || employeeData.workZoneId !== undefined || employeeData.location !== undefined) {
+        const existingEmp = await prisma.employee.findUnique({ where: { id }, select: { organizationId: true } });
+        if (existingEmp) {
+            const resolvedLoc = await resolveEmployeeWorkLocation(employeeData, existingEmp.organizationId);
+            updateData.workMode = resolvedLoc.workMode;
+            updateData.location = resolvedLoc.location;
+            updateData.workZoneId = resolvedLoc.workZoneId;
+        }
     }
 
     if (employeeData.status !== undefined) updateData.status = employeeData.status;
@@ -324,14 +396,15 @@ const updateEmployee = async (id, data) => {
     const employee = await prisma.employee.update({
         where: { id },
         data: updateData,
-        include: { user: true }
+        include: { user: true, workZone: true }
     });
 
-    // Keep linked User name and role in sync with Employee
-    if ((employeeData.fullName || employeeData.role) && employee.user) {
+    // Keep linked User name, email and role in sync with Employee
+    if ((employeeData.fullName || employeeData.role || updateData.email) && employee.user) {
         const userSyncData = {};
         if (employeeData.fullName) userSyncData.name = employeeData.fullName;
         if (employeeData.role) userSyncData.role = employeeData.role;
+        if (updateData.email) userSyncData.email = updateData.email;
         await prisma.user.update({
             where: { id: employee.user.id },
             data: userSyncData

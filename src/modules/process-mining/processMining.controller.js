@@ -24,7 +24,7 @@ class ProcessMiningController {
     async exportProcessReport(req, res) {
         try {
             const orgId = req.user?.organizationId || req.query.organizationId || null;
-            const report = await processMiningService.exportProcessReport(orgId);
+            const report = await processMiningService.exportProcessReport(orgId, req.query);
             return successResponse(res, report, 'Process report exported successfully', 200);
         } catch (error) {
             console.error('Process Mining Export Error:', error);

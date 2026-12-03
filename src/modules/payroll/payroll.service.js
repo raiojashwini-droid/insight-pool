@@ -1,5 +1,6 @@
 const prisma = require('../../config/db');
 const { mergeIntervals, subtractIntervals } = require('../../utils/timesheetCalc');
+const { sendMail } = require('../../utils/email.service');
 
 /**
  * Get payroll summary for an organization
@@ -323,7 +324,97 @@ const getPayrollRecords = async (organizationId, startDate, endDate, params = {}
     });
 };
 
+const emailPayslip = async (organizationId, payload) => {
+    const {
+        employeeId,
+        period = 'Current Period',
+        totalHours = 0,
+        overTime = 0,
+        hourlyRate = 0,
+        grossPay = 0,
+        deductions = 0,
+        netPay = 0,
+        status = 'Pending'
+    } = payload;
+
+    const employee = await prisma.employee.findFirst({
+        where: { id: employeeId, organizationId },
+        include: { team: { select: { name: true } } }
+    });
+
+    if (!employee) {
+        const err = new Error('Employee not found in organization');
+        err.statusCode = 404;
+        throw err;
+    }
+
+    if (!employee.email) {
+        const err = new Error('Employee does not have an email address configured');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    const fmt = (n) => Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const subject = `Payslip for ${period} — ${employee.fullName}`;
+    const text = [
+        `Hello ${employee.fullName},`,
+        '',
+        `Here is your payslip summary for ${period}:`,
+        `Role: ${employee.role}${employee.team?.name ? ` (${employee.team.name})` : ''}`,
+        `Hourly Rate: $${fmt(hourlyRate)}/hr`,
+        `Total Hours: ${totalHours}h (Overtime: ${overTime}h)`,
+        `Gross Pay: $${fmt(grossPay)}`,
+        `Tax Deductions (20%): -$${fmt(deductions)}`,
+        `Net Payable: $${fmt(netPay)}`,
+        `Status: ${status}`
+    ].join('\n');
+
+    const html = `
+        <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; border: 1px solid #e5ded2; border-radius: 12px; overflow: hidden; background: #fbf9f5; color: #29291f;">
+            <div style="background: #161c14; color: #f5f1e9; padding: 20px 24px;">
+                <h2 style="margin: 0; font-size: 18px;">Payslip Summary</h2>
+                <p style="margin: 4px 0 0; font-size: 12px; color: #c9a96e;">${period}</p>
+            </div>
+            <div style="padding: 20px 24px;">
+                <p style="margin-top: 0;">Hello <strong>${employee.fullName}</strong>,</p>
+                <table style="width: 100%; border-collapse: collapse; font-size: 13px; margin: 16px 0;">
+                    <tr><td style="padding: 8px 0; border-bottom: 1px solid #e5ded2; color: #777367;">Hourly Rate</td><td style="padding: 8px 0; border-bottom: 1px solid #e5ded2; text-align: right; font-weight: bold;">$${fmt(hourlyRate)}/hr</td></tr>
+                    <tr><td style="padding: 8px 0; border-bottom: 1px solid #e5ded2; color: #777367;">Total Hours</td><td style="padding: 8px 0; border-bottom: 1px solid #e5ded2; text-align: right; font-weight: bold;">${totalHours}h</td></tr>
+                    <tr><td style="padding: 8px 0; border-bottom: 1px solid #e5ded2; color: #777367;">Overtime</td><td style="padding: 8px 0; border-bottom: 1px solid #e5ded2; text-align: right; font-weight: bold;">${overTime}h</td></tr>
+                    <tr><td style="padding: 8px 0; border-bottom: 1px solid #e5ded2; color: #777367;">Gross Pay</td><td style="padding: 8px 0; border-bottom: 1px solid #e5ded2; text-align: right; font-weight: bold;">$${fmt(grossPay)}</td></tr>
+                    <tr><td style="padding: 8px 0; border-bottom: 1px solid #e5ded2; color: #dc2626;">Tax Deductions (20%)</td><td style="padding: 8px 0; border-bottom: 1px solid #e5ded2; text-align: right; font-weight: bold; color: #dc2626;">-$${fmt(deductions)}</td></tr>
+                    <tr><td style="padding: 12px 0; font-size: 15px; font-weight: bold;">Net Payable</td><td style="padding: 12px 0; text-align: right; font-size: 16px; font-weight: bold; color: #161c14;">$${fmt(netPay)}</td></tr>
+                </table>
+                <p style="font-size: 12px; color: #777367; margin-bottom: 0;">Status: <strong>${status}</strong></p>
+            </div>
+        </div>
+    `;
+
+    const mailResult = await sendMail({ to: employee.email, subject, text, html });
+
+    // Persist notification so offline employees also see it
+    await prisma.notification.create({
+        data: {
+            organizationId,
+            title: `Payslip sent for ${period}`,
+            description: `Net Payable: $${fmt(netPay)} (${totalHours}h)`,
+            type: 'success',
+            targetUserId: employee.id,
+            metadata: JSON.stringify({ employeeId: employee.id, period, netPay, event: 'payslip-emailed' }),
+            unread: true
+        }
+    }).catch(() => {});
+
+    return {
+        email: employee.email,
+        sent: !!mailResult.sent,
+        simulated: !!mailResult.simulated,
+        error: mailResult.error || null
+    };
+};
+
 module.exports = {
     getPayrollSummary,
-    getPayrollRecords
+    getPayrollRecords,
+    emailPayslip
 };

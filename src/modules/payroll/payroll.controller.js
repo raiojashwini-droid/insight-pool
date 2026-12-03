@@ -33,7 +33,25 @@ const getPayrollRecords = async (req, res) => {
     }
 };
 
+const emailPayslip = async (req, res) => {
+    try {
+        const organizationId = await getOrganizationId(req);
+        const { employeeId } = req.body;
+
+        if (!employeeId) {
+            return errorResponse(res, 'employeeId is required', 400);
+        }
+
+        const result = await payrollService.emailPayslip(organizationId, req.body);
+        return successResponse(res, result, result.sent ? 'Payslip email sent successfully' : 'Payslip notification processed');
+    } catch (error) {
+        console.error('Error sending payslip email:', error);
+        return errorResponse(res, error.statusCode ? error.message : (error.message || 'Internal server error'), error.statusCode || 500);
+    }
+};
+
 module.exports = {
     getPayrollSummary,
-    getPayrollRecords
+    getPayrollRecords,
+    emailPayslip
 };

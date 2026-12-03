@@ -5,6 +5,8 @@ const inviteEmployeeSchema = z.object({
     email: z.string().email("Valid email is required"),
     teamId: z.string().optional().nullable(),
     location: z.string().optional().default('Remote'),
+    workMode: z.string().optional(),
+    workZoneId: z.string().optional().nullable(),
     computerType: z.enum(['COMPANY', 'PERSONAL']).default('PERSONAL'),
     organizationId: z.string().optional().nullable(),
     role: z.enum(['ADMIN', 'MANAGER', 'EMPLOYEE']).default('EMPLOYEE'),
@@ -15,9 +17,12 @@ const inviteEmployeeSchema = z.object({
 
 const updateEmployeeSchema = z.object({
     fullName: z.string().optional(),
+    email: z.string().email("Valid email is required").optional(),
     role: z.enum(['ADMIN', 'MANAGER', 'EMPLOYEE']).optional(),
     teamId: z.string().optional().nullable(),
     location: z.string().optional(),
+    workMode: z.string().optional(),
+    workZoneId: z.string().optional().nullable(),
     status: z.enum(['INVITED', 'ACTIVE', 'OFFLINE', 'IDLE', 'DEACTIVATED', 'MERGED']).optional(),
     hourlyRate: z.number().optional(),
     avatar: z.string().optional(),

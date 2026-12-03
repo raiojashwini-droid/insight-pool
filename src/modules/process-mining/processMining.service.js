@@ -11,11 +11,35 @@ class ProcessMiningService {
      * Discovers process model, DFG graph, PCE metrics, variants, and bottlenecks
      */
     async discoverProcess(organizationId = null, queryParams = {}) {
+        const { startDate, endDate, userId, teamId } = queryParams || {};
         const orgFilter = organizationId && organizationId !== 'all' ? { organizationId } : {};
+
+        const taskWhere = { ...orgFilter };
+        const activityWhere = { ...orgFilter };
+
+        if (userId) {
+            taskWhere.employeeId = userId;
+            activityWhere.employeeId = userId;
+        } else if (teamId) {
+            taskWhere.employee = { teamId };
+            activityWhere.employee = { teamId };
+        }
+
+        if (startDate || endDate) {
+            const start = startDate ? new Date(startDate) : new Date(0);
+            if (!isNaN(start.getTime())) start.setHours(0, 0, 0, 0);
+            const end = endDate ? new Date(endDate) : new Date();
+            if (!isNaN(end.getTime())) end.setHours(23, 59, 59, 999);
+
+            if (!isNaN(start.getTime()) && !isNaN(end.getTime())) {
+                taskWhere.createdAt = { gte: start, lte: end };
+                activityWhere.timestamp = { gte: start, lte: end };
+            }
+        }
 
         // 1. Fetch real tasks with their time logs and activities
         const tasks = await prisma.task.findMany({
-            where: orgFilter,
+            where: taskWhere,
             include: {
                 project: { select: { id: true, name: true } },
                 employee: { select: { id: true, fullName: true, email: true } },
@@ -27,7 +51,7 @@ class ProcessMiningService {
 
         // 2. Fetch recent activity logs to analyze application workflow handoffs
         const activityLogs = await prisma.activityLog.findMany({
-            where: orgFilter,
+            where: activityWhere,
             select: {
                 id: true,
                 appWebsite: true,
@@ -237,8 +261,8 @@ class ProcessMiningService {
     /**
      * Exportable Process Mining Data
      */
-    async exportProcessReport(organizationId) {
-        const processData = await this.discoverProcess(organizationId);
+    async exportProcessReport(organizationId, queryParams = {}) {
+        const processData = await this.discoverProcess(organizationId, queryParams);
         return {
             metadata: {
                 reportTitle: 'Automated Workforce Process Mining & Workflow Intelligence Report',

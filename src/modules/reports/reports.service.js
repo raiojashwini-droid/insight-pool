@@ -1,6 +1,12 @@
 const prisma = require('../../config/db');
 const { getOrganizationId } = require('../../utils/orgId');
 
+const parseCsvIds = (val) => {
+    if (!val) return [];
+    if (Array.isArray(val)) return val.map(String).filter(Boolean);
+    return String(val).split(',').map(s => s.trim()).filter(Boolean);
+};
+
 /**
  * Builds a generic filter object for reports.
  */
@@ -20,10 +26,18 @@ const buildReportFilter = (organizationId, startDate, endDate, params = {}) => {
         }
     }
 
-    if (userId) {
-        where.employeeId = userId;
-    } else if (teamId) {
-        where.employee = { teamId: teamId };
+    const userIds = parseCsvIds(userId);
+    const teamIds = parseCsvIds(teamId);
+
+    if (userIds.length > 0 && teamIds.length > 0) {
+        where.OR = [
+            { employeeId: { in: userIds } },
+            { employee: { teamId: { in: teamIds } } }
+        ];
+    } else if (userIds.length > 0) {
+        where.employeeId = userIds.length === 1 ? userIds[0] : { in: userIds };
+    } else if (teamIds.length > 0) {
+        where.employee = { teamId: teamIds.length === 1 ? teamIds[0] : { in: teamIds } };
     }
 
     return where;
@@ -124,8 +138,8 @@ const getWorkTypeByCategory = async (organizationId, startDate, endDate, params 
     const currentWhere = buildReportFilter(organizationId, start, end, params);
     const compWhere = buildReportFilter(organizationId, compStart, compEnd, params);
 
-    // Fetch current and comparison logs in parallel from MySQL
-    const [currentLogs, compLogs, currentActivity, compActivity] = await Promise.all([
+    // Fetch current and comparison logs + productivity rules in parallel from MySQL
+    const [currentLogs, compLogs, currentActivity, compActivity, productivityRules] = await Promise.all([
         prisma.appUsageLog.findMany({
             where: currentWhere,
             include: { employee: { select: { id: true, fullName: true, location: true, workMode: true } } }
@@ -141,8 +155,17 @@ const getWorkTypeByCategory = async (organizationId, startDate, endDate, params 
         prisma.activityLog.findMany({
             where: compWhere,
             include: { employee: { select: { id: true, fullName: true, location: true, workMode: true } } }
+        }),
+        prisma.productivityRule.findMany({
+            where: { organizationId }
         })
     ]);
+
+    const matchProductivityRule = (item) => {
+        if (!productivityRules.length) return null;
+        const target = `${item.appName || ''} ${item.appWebsite || ''} ${item.domain || ''}`.toLowerCase();
+        return productivityRules.find(r => r.appOrDomain && target.includes(r.appOrDomain.toLowerCase())) || null;
+    };
 
     // Data accumulator per category
     const categoryStats = {};
@@ -167,7 +190,8 @@ const getWorkTypeByCategory = async (organizationId, startDate, endDate, params 
 
     // Process logs helper
     const processItem = (item, isComparison = false) => {
-        const catName = normalizeCategoryName(item.category || item.appWebsite, item.appName || item.appWebsite, item.domain);
+        const matchedRule = matchProductivityRule(item);
+        const catName = normalizeCategoryName(matchedRule?.category || item.category || item.appWebsite, item.appName || item.appWebsite, item.domain);
         if (!categoryStats[catName]) {
             categoryStats[catName] = {
                 name: catName,
@@ -194,8 +218,8 @@ const getWorkTypeByCategory = async (organizationId, startDate, endDate, params 
             bucket.remoteSeconds += dur;
         }
 
-        // Productivity
-        const prod = (item.productivity || 'NEUTRAL').toUpperCase();
+        // Productivity (apply ProductivityRule if matched)
+        const prod = (matchedRule?.productivity || item.productivity || 'NEUTRAL').toUpperCase();
         if (prod === 'PRODUCTIVE') bucket.productiveSeconds += dur;
         else if (prod === 'UNPRODUCTIVE') bucket.unproductiveSeconds += dur;
         else bucket.neutralSeconds += dur;
@@ -476,12 +500,7 @@ const getAppsReport = async (organizationId, startDate, endDate, params) => {
             select: { appName: true, category: true, productivity: true, duration: true, employeeId: true, timestamp: true }
         }),
         prisma.activityLog.findMany({
-            where: {
-                organizationId,
-                timestamp: { gte: startDate, lte: endDate },
-                ...(params?.userId ? { employeeId: params.userId } : {}),
-                ...(params?.teamId ? { employee: { teamId: params.teamId } } : {})
-            },
+            where,
             select: { appWebsite: true, productivity: true, duration: true, employeeId: true, timestamp: true }
         })
     ]);
@@ -605,17 +624,27 @@ const getAdherenceReport = async (organizationId, startDate, endDate, params, op
     const { userId, teamId } = params || {};
     const { maskNames = false } = options;
 
-    const employeeWhere = { organizationId, role: 'EMPLOYEE' };
-    if (userId) {
-        employeeWhere.id = userId;
-    } else if (teamId) {
-        employeeWhere.teamId = teamId;
+    const employeeWhere = { organizationId, role: { not: 'ADMIN' } };
+    const userIds = parseCsvIds(userId);
+    const teamIds = parseCsvIds(teamId);
+    if (userIds.length > 0 && teamIds.length > 0) {
+        employeeWhere.OR = [
+            { id: { in: userIds } },
+            { teamId: { in: teamIds } }
+        ];
+    } else if (userIds.length > 0) {
+        employeeWhere.id = userIds.length === 1 ? userIds[0] : { in: userIds };
+    } else if (teamIds.length > 0) {
+        employeeWhere.teamId = teamIds.length === 1 ? teamIds[0] : { in: teamIds };
     }
 
     const employees = await prisma.employee.findMany({
         where: employeeWhere,
         include: {
             attendance: {
+                where: { date: { gte: startDate, lte: endDate } }
+            },
+            shifts: {
                 where: { date: { gte: startDate, lte: endDate } }
             },
             agent: { select: { status: true, lastSeen: true } },
@@ -644,6 +673,8 @@ const getAdherenceReport = async (organizationId, startDate, endDate, params, op
             employee: emp.fullName,
             isOnline,
             currentApp: currentApp && currentApp !== 'Unknown' ? currentApp : null,
+            scheduledShifts: emp.shifts ? emp.shifts.length : 0,
+            lateCount: lateAttendance,
             status: totalAttendance === 0 ? 'No Attendance' : adherenceScore >= 90 ? 'Excellent' : adherenceScore >= 80 ? 'Good' : 'Needs Improvement',
             adherence: adherenceScore
         };
@@ -714,7 +745,7 @@ const getLocationInsights = async (organizationId, startDate, endDate, params) =
     const dayMap = {};
 
     employees.forEach(emp => {
-        const isOffice = String(emp.location || '').toLowerCase().includes('office');
+        const isOffice = `${emp.workMode || ''} ${emp.location || ''}`.toLowerCase().includes('office');
         if (isOffice) officeCount++;
         else remoteCount++;
 
@@ -813,13 +844,15 @@ const getWorkloadReport = async (organizationId, startDate, endDate, params) => 
     const { userId, teamId } = params || {};
     
     const teamWhere = { organizationId };
-    if (teamId) {
-        teamWhere.id = teamId;
+    const teamIds = parseCsvIds(teamId);
+    const userIds = parseCsvIds(userId);
+    if (teamIds.length > 0) {
+        teamWhere.id = teamIds.length === 1 ? teamIds[0] : { in: teamIds };
     }
 
     const employeeWhere = {};
-    if (userId) {
-        employeeWhere.id = userId;
+    if (userIds.length > 0) {
+        employeeWhere.id = userIds.length === 1 ? userIds[0] : { in: userIds };
     }
 
     const teams = await prisma.team.findMany({
@@ -830,26 +863,36 @@ const getWorkloadReport = async (organizationId, startDate, endDate, params) => 
                 include: {
                     attendance: {
                         where: { date: { gte: startDate, lte: endDate } }
+                    },
+                    tasks: {
+                        where: { status: { not: 'FINALIZED' } },
+                        select: { id: true }
                     }
                 }
             }
         }
     });
 
+    const daySpan = Math.max(1, Math.round((new Date(endDate) - new Date(startDate)) / 86400000) || 1);
+    const hoursPerEmployee = Math.min(daySpan, 31) * 8;
+
     const data = teams.map(team => {
         let totalHours = 0;
-        let totalCapacity = team.employees.length * 40; // Assuming 40h per week capacity for now
+        let taskCount = 0;
+        let totalCapacity = team.employees.length * hoursPerEmployee;
 
         team.employees.forEach(emp => {
             const hours = emp.attendance.reduce((acc, curr) => acc + (curr.duration || 0), 0) / 3600;
             totalHours += hours;
+            taskCount += (emp.tasks ? emp.tasks.length : 0);
         });
 
         return {
             team: team.name,
             hours: Math.round(totalHours * 10) / 10,
             capacity: totalCapacity || 1,
-            employeeCount: team.employees.length
+            employeeCount: team.employees.length,
+            taskCount
         };
     });
 

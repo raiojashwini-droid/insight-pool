@@ -11,6 +11,7 @@ router.use(roleMiddleware(['ADMIN', 'MANAGER']));
 
 router.get('/summary', payrollController.getPayrollSummary);
 router.get('/records', payrollController.getPayrollRecords);
+router.post('/email-slip', payrollController.emailPayslip);
 
 // Direct Cloud Payroll Integrations (Gusto, ADP, QuickBooks)
 router.get('/integrations/status', cloudPayrollController.getAllStatus);
