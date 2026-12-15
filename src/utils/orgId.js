@@ -14,14 +14,15 @@ async function getOrganizationId(req) {
     // 2. Check linked employee
     if (req.user?.employeeId) {
         const employee = await prisma.employee.findUnique({
-            where: { id: req.user.employeeId }
+            where: { id: req.user.employeeId },
+            select: { organizationId: true }
         });
         if (employee?.organizationId) return employee.organizationId;
     }
 
-    // 3. Global Fallback (for ADMINs without employee record)
-    const org = await prisma.organization.findFirst({ select: { id: true } });
-    return org?.id || 'default-org-id';
+    const err = new Error('Organization context is missing or unauthorized');
+    err.statusCode = 403;
+    throw err;
 }
 
 module.exports = { getOrganizationId };

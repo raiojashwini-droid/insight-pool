@@ -17,9 +17,14 @@ if (!databaseUrl || !databaseUrl.startsWith('mysql://')) {
     process.env.DATABASE_URL = databaseUrl;
 }
 
+// JWT_SECRET must be explicitly set - no default for security
+if (!process.env.JWT_SECRET) {
+    throw new Error('JWT_SECRET environment variable is required. Set it in .env file.');
+}
+
 module.exports = {
     PORT: process.env.PORT || 5000,
     DATABASE_URL: process.env.DATABASE_URL,
-    JWT_SECRET: process.env.JWT_SECRET || 'supersecretkey',
+    JWT_SECRET: process.env.JWT_SECRET,
     NODE_ENV: process.env.NODE_ENV || 'development',
 };

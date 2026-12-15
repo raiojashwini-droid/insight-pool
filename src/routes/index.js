@@ -28,6 +28,7 @@ const notificationsRoutes = require('../modules/notifications/notifications.rout
 const webhookIngressRoutes = require('../modules/webhooks/webhookIngress.routes');
 const processMiningRoutes = require('../modules/process-mining/processMining.routes');
 const complianceReadinessRoutes = require('../modules/compliance-readiness/complianceReadiness.routes');
+const integrationsRoutes = require('../modules/integrations/integrations.routes');
 const { successResponse } = require('../utils/response');
 
 // Routes
@@ -36,7 +37,6 @@ router.use('/organization', organizationRoutes);
 router.use('/teams', teamsRoutes);
 router.use('/employees', employeesRoutes);
 router.use('/activity', activityRoutes);
-router.use('/activities', activityRoutes);
 router.use('/screenshots', screenshotsRoutes);
 router.use('/analytics', analyticsRoutes);
 router.use('/productivity', productivityRoutes);
@@ -60,6 +60,7 @@ router.use('/notifications', notificationsRoutes);
 router.use('/webhooks', webhookIngressRoutes);
 router.use('/process-mining', processMiningRoutes);
 router.use('/compliance-readiness', complianceReadinessRoutes);
+router.use('/integrations', integrationsRoutes);
 
 router.get('/health', (req, res) => {
     return successResponse(res, null, 'Backend Running', 200);

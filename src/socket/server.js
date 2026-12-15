@@ -73,6 +73,30 @@ const initSocketServer = (server) => {
             if (!decoded) {
                 return next(new Error('Invalid token'));
             }
+
+            const empId = decoded.employeeId;
+            if (empId) {
+                prisma.employee.findUnique({
+                    where: { id: empId },
+                    select: { status: true, organizationId: true, teamId: true, role: true }
+                }).then(emp => {
+                    if (emp && emp.status === 'DEACTIVATED') {
+                        return next(new Error('Account deactivated'));
+                    }
+                    socket.user = emp ? {
+                        ...decoded,
+                        organizationId: emp.organizationId || decoded.organizationId,
+                        teamId: emp.teamId || decoded.teamId,
+                        role: emp.role || decoded.role,
+                    } : decoded;
+                    return next();
+                }).catch(() => {
+                    socket.user = decoded;
+                    return next();
+                });
+                return;
+            }
+
             socket.user = decoded;
             next();
         } catch (err) {
