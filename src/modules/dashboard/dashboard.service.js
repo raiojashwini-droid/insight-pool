@@ -86,6 +86,9 @@ async function calculateMetrics(
   };
   if (employeeId) attWhere.employeeId = employeeId;
   if (teamId) attWhere.employee = { teamId };
+  if (role) {
+    attWhere.employee = { ...(attWhere.employee || {}), role };
+  }
 
   const attendances = await prisma.attendance.findMany({ where: attWhere });
   let attendanceWorkTime = 0;
@@ -333,6 +336,9 @@ async function getDailyProductivityBreakdown(
   if (role) {
     attWhere.employee = { ...(attWhere.employee || {}), role };
   }
+  if (role) {
+    attWhere.employee = { ...(attWhere.employee || {}), role };
+  }
 
   const attendances = await prisma.attendance.findMany({ where: attWhere });
   attendances.forEach((att) => {
@@ -456,6 +462,9 @@ async function getIntradayActivity(
   };
   if (employeeId) attWhere.employeeId = employeeId;
   if (teamId) attWhere.employee = { teamId };
+  if (role) {
+    attWhere.employee = { ...(attWhere.employee || {}), role };
+  }
   if (role) {
     attWhere.employee = { ...(attWhere.employee || {}), role };
   }

@@ -1,3 +1,4 @@
+
 const prisma = require('../../config/db');
 const bcrypt = require('bcrypt');
 
@@ -97,6 +98,10 @@ const getEmployees = async (organizationId, filter = {}) => {
                     status: { in: ['IN_OPERATIONS', 'QUALITY_ASSURANCE'] }
                 },
                 include: { project: true },
+                take: 1
+            },
+            shifts: {
+                orderBy: [{ date: 'desc' }, { updatedAt: 'desc' }],
                 take: 1
             }
         },
@@ -224,7 +229,10 @@ const getEmployees = async (organizationId, filter = {}) => {
             location: cleanLoc || 'Remote',
             workMode: emp.workMode || 'Remote',
             workZoneId: emp.workZoneId || null,
-            workZone: emp.workZone || null
+            workZone: emp.workZone || null,
+            shiftStartTime: emp.shifts?.[0]?.startTime || '',
+            shiftEndTime: emp.shifts?.[0]?.endTime || '',
+            shiftDate: emp.shifts?.[0]?.date ? new Date(emp.shifts[0].date).toISOString().split('T')[0] : ''
         };
     });
 };
@@ -238,6 +246,10 @@ const getEmployeeById = async (id) => {
         include: {
             team: true,
             workZone: true,
+            shifts: {
+                orderBy: [{ date: 'desc' }, { updatedAt: 'desc' }],
+                take: 1
+            },
             user: {
                 select: {
                     id: true,
@@ -247,6 +259,33 @@ const getEmployeeById = async (id) => {
             }
         }
     });
+};
+
+const upsertEmployeeShift = async (employeeId, organizationId, shiftStartTime, shiftEndTime) => {
+    if (!shiftStartTime || !shiftEndTime) return;
+
+    const existingShift = await prisma.shift.findFirst({
+        where: { employeeId },
+        orderBy: [{ date: 'desc' }, { updatedAt: 'desc' }]
+    });
+
+    if (existingShift) {
+        await prisma.shift.update({
+            where: { id: existingShift.id },
+            data: { startTime: shiftStartTime, endTime: shiftEndTime }
+        });
+    } else {
+        const now = new Date();
+        await prisma.shift.create({
+            data: {
+                employeeId,
+                organizationId,
+                startTime: shiftStartTime,
+                endTime: shiftEndTime,
+                date: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0)
+            }
+        });
+    }
 };
 
 /**
@@ -341,6 +380,10 @@ const inviteEmployee = async (data) => {
         });
     }
 
+    if (data.shiftStartTime && data.shiftEndTime) {
+        await upsertEmployeeShift(employee.id, employee.organizationId, data.shiftStartTime, data.shiftEndTime);
+    }
+
     return employee;
 };
 
@@ -398,6 +441,10 @@ const updateEmployee = async (id, data) => {
         data: updateData,
         include: { user: true, workZone: true }
     });
+
+    if (employeeData.shiftStartTime && employeeData.shiftEndTime) {
+        await upsertEmployeeShift(employee.id, employee.organizationId, employeeData.shiftStartTime, employeeData.shiftEndTime);
+    }
 
     // Keep linked User name, email and role in sync with Employee
     if ((employeeData.fullName || employeeData.role || updateData.email) && employee.user) {

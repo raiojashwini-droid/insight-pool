@@ -3,12 +3,13 @@ const cors = require('cors');
 const path = require('path');
 const routes = require('./routes');
 const errorMiddleware = require('./middlewares/error.middleware');
+const { corsOriginValidator } = require('./config/cors');
 
 const app = express();
 
 // Middlewares
 const corsOptions = {
-    origin: true,
+    origin: corsOriginValidator,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin']

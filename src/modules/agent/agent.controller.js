@@ -326,11 +326,21 @@ const logActivity = async (req, res) => {
                 timestamp: new Date()
             });
 
-            // 3. Ensure employee shows as ONLINE
-            io.to(room).emit('employee:status', {
-                employeeId,
-                status: (data.idleTime || 0) > 60 ? 'idle' : 'online'
-            });
+            // 3. Ensure employee shows accurate live status without overwriting active BREAK
+            const currentDbStatus = (agent.employee.status || '').toUpperCase();
+            if (currentDbStatus === 'BREAK') {
+                io.to(room).emit('employee:status', {
+                    employeeId,
+                    status: 'BREAK'
+                });
+            } else {
+                const currentIdleSec = Number(data.idleTime || 0);
+                io.to(room).emit('employee:status', {
+                    employeeId,
+                    status: currentIdleSec >= 300 ? 'idle' : 'online',
+                    idleDuration: currentIdleSec
+                });
+            }
         }
 
         return successResponse(res, { taskId: validatedTaskId, violation: !!data.violation }, 'Activity logged');
@@ -571,6 +581,11 @@ const handleIdleActivity = async (req, res) => {
         const empRole = (employee.role || '').toUpperCase();
         if (empRole === 'ADMIN' || empRole === 'MANAGER') {
             return successResponse(res, { message: 'Inactivity tracking is bypassed for administrative and managerial roles.' });
+        }
+
+        // Protect explicit BREAK status from being overwritten by agent IDLE or RESUMED events
+        if ((employee.status || '').toUpperCase() === 'BREAK') {
+            return successResponse(res, { message: 'Inactivity updates ignored while employee is on an explicit break.' });
         }
 
         const organizationId = employee.organizationId;

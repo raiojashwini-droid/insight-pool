@@ -7,15 +7,21 @@ const getReportData = async (req, res) => {
         const { type, userId, teamId, compareStartDate, compareEndDate } = req.query;
         const organizationId = await getOrganizationId(req);
         const parseStart = (value) => {
+            if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
+                return new Date(`${value.trim()}T00:00:00.000Z`);
+            }
             const d = new Date(value);
             if (Number.isNaN(d.getTime())) return new Date(new Date().setDate(new Date().getDate() - 7));
-            d.setHours(0, 0, 0, 0);
+            d.setUTCHours(0, 0, 0, 0);
             return d;
         };
         const parseEnd = (value) => {
+            if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
+                return new Date(`${value.trim()}T23:59:59.999Z`);
+            }
             const d = new Date(value);
             if (Number.isNaN(d.getTime())) return new Date();
-            d.setHours(23, 59, 59, 999);
+            d.setUTCHours(23, 59, 59, 999);
             return d;
         };
         const startDate = req.query.startDate ? parseStart(req.query.startDate) : parseStart(new Date());

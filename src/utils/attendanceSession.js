@@ -22,9 +22,10 @@ async function touchAgentLastSeen(employeeId) {
 }
 
 /**
- * Called on agent heartbeat / first activity — one open session per employee.
+ * Called on agent heartbeat / activity — updates agent lastSeen without auto clock-in.
+ * Employees must clock in manually from the web portal.
  */
-async function onAgentPulse(employeeId, organizationId) {
+async function onAgentPulse(employeeId) {
     if (!employeeId) return;
 
     // Guard: Never pulse attendance or update status for deactivated employees
@@ -37,23 +38,6 @@ async function onAgentPulse(employeeId, organizationId) {
     }
 
     await touchAgentLastSeen(employeeId);
-
-    // Keep existing open session running without closing or splitting it
-    const existingOpen = await prisma.attendance.findFirst({
-        where: { employeeId, clockOut: null },
-        select: { id: true }
-    });
-    if (existingOpen) {
-        return existingOpen;
-    }
-
-    try {
-        await attendanceService.clockIn(employeeId, organizationId || 'default-org-id');
-    } catch (err) {
-        if (!err.message.includes('Already clocked in') && err.statusCode !== 409) {
-            throw err;
-        }
-    }
 }
 
 /**

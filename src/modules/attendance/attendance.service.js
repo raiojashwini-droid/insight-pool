@@ -549,6 +549,35 @@ const attendanceService = {
             orderBy: [{ date: 'desc' }, { clockIn: 'asc' }],
         });
 
+        const manualWhere = {
+            organizationId,
+            employee: where.employee,
+        };
+        if (filters.employeeId) manualWhere.employeeId = filters.employeeId;
+        if (filters.startDate && filters.endDate) {
+            const start = new Date(filters.startDate);
+            start.setHours(0, 0, 0, 0);
+            const end = new Date(filters.endDate);
+            end.setHours(23, 59, 59, 999);
+            manualWhere.startTime = { gte: start, lte: end };
+        }
+
+        const manualRecords = await prisma.manualTime.findMany({
+            where: manualWhere,
+            include: {
+                employee: {
+                    select: {
+                        fullName: true,
+                        location: true,
+                        role: true,
+                        teamId: true,
+                        team: { select: { name: true, description: true } },
+                    },
+                },
+            },
+            orderBy: [{ startTime: 'asc' }],
+        });
+
         const map = new Map();
         const now = Date.now();
 
@@ -632,6 +661,57 @@ const attendanceService = {
                         agg.clockOutLocationStatus = row.clockOutLocationStatus ?? null;
                     }
                 }
+            }
+        });
+
+        manualRecords.forEach((row) => {
+            const dateKey = new Date(row.startTime).toISOString().split('T')[0];
+            const key = `${row.employeeId}_${dateKey}`;
+
+            if (!map.has(key)) {
+                map.set(key, {
+                    id: key,
+                    employeeId: row.employeeId,
+                    organizationId: row.organizationId,
+                    employee: row.employee,
+                    date: row.startTime,
+                    clockIn: row.startTime,
+                    clockOut: row.endTime,
+                    duration: 0,
+                    sessionCount: 0,
+                    late: false,
+                    hasOpen: false,
+                    isManual: true,
+                    clockInLatitude: null,
+                    clockInLongitude: null,
+                    clockInLocationAccuracy: null,
+                    clockInLocationAt: null,
+                    clockInLocationStatus: null,
+                    clockInGeofenceStatus: null,
+                    clockInDistanceMeters: null,
+                    clockOutLatitude: null,
+                    clockOutLongitude: null,
+                    clockOutLocationAccuracy: null,
+                    clockOutLocationAt: null,
+                    clockOutLocationStatus: null,
+                });
+            }
+
+            const agg = map.get(key);
+            agg.sessionCount += 1;
+            agg.isManual = true;
+
+            if (row.startTime && (!agg.clockIn || new Date(row.startTime) < new Date(agg.clockIn))) {
+                agg.clockIn = row.startTime;
+            }
+
+            const seg =
+                row.duration ||
+                Math.max(0, Math.floor((new Date(row.endTime) - new Date(row.startTime)) / 1000));
+            agg.duration += seg;
+
+            if (!agg.hasOpen && row.endTime && (!agg.clockOut || new Date(row.endTime) > new Date(agg.clockOut))) {
+                agg.clockOut = row.endTime;
             }
         });
 

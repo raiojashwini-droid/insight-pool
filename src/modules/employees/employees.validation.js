@@ -12,7 +12,10 @@ const inviteEmployeeSchema = z.object({
     role: z.enum(['ADMIN', 'MANAGER', 'EMPLOYEE']).default('EMPLOYEE'),
     hourlyRate: z.number().optional().nullable(),
     password: z.string().min(6).optional().nullable(),
-    status: z.enum(['INVITED', 'ACTIVE', 'OFFLINE', 'IDLE', 'DEACTIVATED', 'MERGED']).optional().default('ACTIVE')
+    status: z.enum(['INVITED', 'ACTIVE', 'OFFLINE', 'IDLE', 'DEACTIVATED', 'MERGED']).optional().default('ACTIVE'),
+    shiftStartTime: z.string().optional().nullable(),
+    shiftEndTime: z.string().optional().nullable(),
+    shiftDate: z.string().optional().nullable()
 });
 
 const updateEmployeeSchema = z.object({
@@ -27,6 +30,9 @@ const updateEmployeeSchema = z.object({
     hourlyRate: z.number().optional(),
     avatar: z.string().optional(),
     password: z.string().min(6).optional(),
+    shiftStartTime: z.string().optional().nullable(),
+    shiftEndTime: z.string().optional().nullable(),
+    shiftDate: z.string().optional().nullable()
 });
 
 module.exports = {

@@ -1,4 +1,5 @@
 const prisma = require('../../config/db');
+const { resolveEmployeePresence } = require('../../utils/presenceStatus');
 
 const activityService = {
     createActivityLog: async (data) => {
@@ -506,36 +507,53 @@ const activityService = {
         if (employeeId) empWhere.id = employeeId;
         if (teamId) empWhere.teamId = teamId;
 
-        // RBAC: Managers cannot see Admin activity; filter by manager's team if assigned
+        // RBAC: Managers cannot see Admin activity; fail closed if manager has no teamId
         if (requester?.role === 'MANAGER') {
             empWhere.role = { not: 'ADMIN' };
-            const manager = await prisma.employee.findUnique({
-                where: { id: requester.employeeId },
-                select: { teamId: true }
-            });
+            const manager = requester.employeeId
+                ? await prisma.employee.findUnique({
+                    where: { id: requester.employeeId },
+                    select: { teamId: true }
+                })
+                : null;
             if (manager && manager.teamId) {
                 empWhere.teamId = manager.teamId;
+            } else {
+                empWhere.id = '__NO_TEAM_ACCESS__';
             }
         } else if (requester?.role === 'EMPLOYEE') {
-            empWhere.id = requester.employeeId;
+            empWhere.id = requester.employeeId || '__NO_EMPLOYEE_ACCESS__';
         }
 
-        const employees = await prisma.employee.findMany({
-            where: empWhere,
-            include: {
-                team: true,
-                user: { select: { email: true, role: true } },
-                attendance: {
-                    where: {
-                        OR: [
-                            { date: { gte: startOfDay, lte: endOfDay } },
-                            { clockIn: { gte: startOfDay, lte: endOfDay } }
-                        ]
+        const [employees, openAttendances] = await Promise.all([
+            prisma.employee.findMany({
+                where: empWhere,
+                include: {
+                    team: true,
+                    user: { select: { email: true, role: true } },
+                    agent: { select: { status: true, lastSeen: true } },
+                    liveActivities: {
+                        orderBy: { createdAt: 'desc' },
+                        take: 1,
+                        select: { idleTime: true, createdAt: true }
                     },
-                    orderBy: { clockIn: 'asc' }
+                    attendance: {
+                        where: {
+                            OR: [
+                                { date: { gte: startOfDay, lte: endOfDay } },
+                                { clockIn: { gte: startOfDay, lte: endOfDay } }
+                            ]
+                        },
+                        orderBy: { clockIn: 'asc' }
+                    }
                 }
-            }
-        });
+            }),
+            prisma.attendance.findMany({
+                where: { organizationId, clockOut: null },
+                select: { employeeId: true }
+            })
+        ]);
+        const openAttendanceSet = new Set(openAttendances.map(a => a.employeeId));
 
         const logWhere = {
             organizationId,
@@ -750,20 +768,33 @@ const activityService = {
                 ? (new Date(firstAttendance.clockIn).getHours() > 9 || (new Date(firstAttendance.clockIn).getHours() === 9 && new Date(firstAttendance.clockIn).getMinutes() > 15))
                 : (firstLog ? (new Date(firstLog.timestamp).getHours() > 9 || (new Date(firstLog.timestamp).getHours() === 9 && new Date(firstLog.timestamp).getMinutes() > 15)) : false);
 
-            const hasOpenAttendance = empAttendances.some(att => att.clockIn && !att.clockOut);
-            const rawEmpStatus = (emp.status || 'OFFLINE').toUpperCase();
-            let liveStatus = 'OFFLINE';
-            if (rawEmpStatus === 'BREAK') liveStatus = 'BREAK';
-            else if (rawEmpStatus === 'IDLE') liveStatus = 'IDLE';
-            else if (hasOpenAttendance || rawEmpStatus === 'ACTIVE' || rawEmpStatus === 'ONLINE') liveStatus = 'ACTIVE';
+            const hasOpenAttendance = openAttendanceSet.has(emp.id) || empAttendances.some(att => att.clockIn && !att.clockOut);
+            const latestLive = emp.liveActivities?.[0] || null;
+            const latestIdleSec = latestLive && (Date.now() - new Date(latestLive.createdAt).getTime()) <= 180000
+                ? (latestLive.idleTime || 0)
+                : 0;
+            const presence = resolveEmployeePresence({
+                employeeStatus: emp.status,
+                agent: emp.agent,
+                hasOpenAttendance,
+                idleStartTime: emp.idleStartTime,
+                latestIdleSeconds: latestIdleSec,
+            });
 
             return {
                 id: emp.id,
                 name: emp.fullName || emp.user?.email || 'Employee',
+                email: emp.email || emp.user?.email || null,
                 initials: (emp.fullName || 'E').split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase(),
                 team: emp.team?.name || 'General Team',
                 role: emp.role || emp.user?.role || 'EMPLOYEE',
-                status: liveStatus,
+                status: presence.legacyStatus,
+                presenceStatus: presence.presenceStatus,
+                agentConnected: presence.agentConnected,
+                isClockedIn: presence.isClockedIn,
+                isOnBreak: presence.isOnBreak,
+                isIdle: presence.isIdle,
+                lastSeen: presence.lastSeen,
                 designation: emp.designation || 'Specialist',
                 activeHoursFormatted,
                 workHoursFormatted,

@@ -6,6 +6,7 @@ const activityService = require('../modules/activity/activity.service');
 const { HEARTBEAT_SECONDS } = require('../utils/resolveAppActivity');
 const { resolveAppActivityForOrg } = require('../utils/resolveAppActivityForOrg');
 const { upsertAppUsageLog } = require('../utils/upsertAppUsageLog');
+const { corsOriginValidator } = require('../config/cors');
 
 // In-memory cache for live employee sessions
 // Map: employeeId -> { socketId, organizationId, status, lastActivity }
@@ -16,7 +17,8 @@ let ioInstance;
 const initSocketServer = (server) => {
     const io = new Server(server, {
         cors: {
-            origin: process.env.FRONTEND_URL || '*',
+            origin: corsOriginValidator,
+            credentials: true,
             methods: ['GET', 'POST']
         }
     });

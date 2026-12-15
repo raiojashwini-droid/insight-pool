@@ -111,18 +111,18 @@ const alertsService = {
             const endOfDay = new Date(now);
             endOfDay.setHours(23, 59, 59, 999);
 
-            const shiftDayStart = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0, 0, 0));
             const shiftDayEnd = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() + 1, 23, 59, 59, 999));
 
-            // 1. Check for valid applicable shift for this employee today
+            // 1. Check for valid applicable standing shift for this employee
             const shift = await prisma.shift.findFirst({
                 where: {
                     employeeId,
-                    date: {
-                        gte: shiftDayStart,
-                        lte: shiftDayEnd
-                    }
-                }
+                    date: { lte: shiftDayEnd }
+                },
+                orderBy: [{ date: 'desc' }, { updatedAt: 'desc' }]
+            }) || await prisma.shift.findFirst({
+                where: { employeeId },
+                orderBy: [{ date: 'desc' }, { updatedAt: 'desc' }]
             });
 
             // Strict rule: Do NOT generate alerts for employees without a valid applicable shift
