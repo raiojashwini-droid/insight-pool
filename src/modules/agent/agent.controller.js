@@ -839,11 +839,14 @@ const handleIdleActivity = async (req, res) => {
                 });
             }
 
-            // Update Employee status and timestamps in DB
+            const currentEmpStatus = (employee.status || '').toUpperCase();
+            const isProtectedStatus = currentEmpStatus === 'BREAK' || currentEmpStatus === 'OFFLINE' || currentEmpStatus === 'DEACTIVATED';
+
+            // Update Employee status and timestamps in DB (do not override BREAK or OFFLINE)
             await prisma.employee.update({
                 where: { id: employeeId },
                 data: {
-                    status: 'ACTIVE',
+                    ...(!isProtectedStatus ? { status: 'ACTIVE' } : {}),
                     lastActiveAt: now,
                     idleStartTime: null,
                     totalIdleSeconds: { increment: Math.max(0, finalDuration) }
@@ -851,11 +854,13 @@ const handleIdleActivity = async (req, res) => {
             });
 
             if (io && room) {
-                io.to(room).emit('employee:status', {
-                    employeeId,
-                    status: 'online',
-                    lastActiveAt: now
-                });
+                if (!isProtectedStatus) {
+                    io.to(room).emit('employee:status', {
+                        employeeId,
+                        status: 'online',
+                        lastActiveAt: now
+                    });
+                }
                 io.to(room).emit('activity:update', {
                     employeeId,
                     activeApp: 'Desktop Activity',

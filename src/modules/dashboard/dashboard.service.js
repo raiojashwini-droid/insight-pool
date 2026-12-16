@@ -47,13 +47,16 @@ async function calculateMetrics(
 
   let activeTime = 0;
   let idleTime = 0;
+  let breakTime = 0;
   let productiveTime = 0;
   let unproductiveTime = 0;
   let neutralTime = 0;
-
   logs.forEach((log) => {
     if (log.activityType === "ACTIVE") activeTime += log.duration;
     if (log.activityType === "IDLE") idleTime += log.duration;
+    if (log.activityType === "BREAK" && log.duration > 0) {
+      breakTime += log.duration;
+    }
 
     if (log.productivity === "PRODUCTIVE") productiveTime += log.duration;
     else if (log.productivity === "UNPRODUCTIVE")
@@ -90,11 +93,26 @@ async function calculateMetrics(
     attWhere.employee = { ...(attWhere.employee || {}), role };
   }
 
-  const attendances = await prisma.attendance.findMany({ where: attWhere });
+  const attendances = await prisma.attendance.findMany({
+    where: attWhere,
+    include: {
+      employee: {
+        select: { status: true }
+      }
+    }
+  });
   let attendanceWorkTime = 0;
   let hasLiveActiveSession = false;
+  let hasLiveBreakSession = false;
+  let earliestClockIn = null;
   const now = Date.now();
   attendances.forEach((att) => {
+    if (att.clockIn) {
+      const ciMs = new Date(att.clockIn).getTime();
+      if (earliestClockIn === null || ciMs < earliestClockIn) {
+        earliestClockIn = ciMs;
+      }
+    }
     if (att.duration && att.duration > 0) {
       attendanceWorkTime += att.duration;
     } else if (att.clockIn && !att.clockOut) {
@@ -102,7 +120,12 @@ async function calculateMetrics(
         0,
         Math.floor((now - new Date(att.clockIn).getTime()) / 1000),
       );
-      hasLiveActiveSession = true;
+      const empStatus = (att.employee?.status || '').toUpperCase();
+      if (empStatus === 'BREAK' || empStatus === 'ON_BREAK') {
+        hasLiveBreakSession = true;
+      } else if (empStatus !== 'OFFLINE') {
+        hasLiveActiveSession = true;
+      }
     } else if (att.clockIn && att.clockOut) {
       attendanceWorkTime += Math.max(
         0,
@@ -114,34 +137,68 @@ async function calculateMetrics(
     }
   });
 
-  if (!hasLiveActiveSession) {
-    const agentWhere = {
-      status: "active",
-      lastSeen: { gte: new Date(Date.now() - 5 * 60 * 1000) },
-    };
-    if (organizationId) agentWhere.employee = { organizationId };
-    if (employeeId) agentWhere.employeeId = employeeId;
-    const activeAgent = await prisma.agent.findFirst({ where: agentWhere });
-    if (activeAgent) {
-      hasLiveActiveSession = true;
+  // For a single employee with attendance records today, only count activity logs since their first clock-in
+  if (employeeId && earliestClockIn !== null) {
+    activeTime = 0;
+    idleTime = 0;
+    breakTime = 0;
+    productiveTime = manualTime;
+    unproductiveTime = 0;
+    neutralTime = 0;
+    logs.forEach((log) => {
+      if (new Date(log.timestamp).getTime() < earliestClockIn) return;
+      if (log.activityType === "ACTIVE") activeTime += log.duration;
+      if (log.activityType === "IDLE") idleTime += log.duration;
+      if (log.activityType === "BREAK" && log.duration > 0) {
+        breakTime += log.duration;
+      }
+
+      if (log.productivity === "PRODUCTIVE") productiveTime += log.duration;
+      else if (log.productivity === "UNPRODUCTIVE")
+        unproductiveTime += log.duration;
+      else if (log.productivity === "NEUTRAL") neutralTime += log.duration;
+    });
+  }
+
+  // Only add live elapsed seconds for an open BREAK log (duration === 0) if the employee is ACTUALLY on break right now
+  if (hasLiveBreakSession) {
+    const openBreakLogs = logs.filter((log) => {
+      if (log.activityType !== "BREAK" || log.duration > 0) return false;
+      if (employeeId && earliestClockIn !== null && new Date(log.timestamp).getTime() < earliestClockIn) return false;
+      return true;
+    });
+    if (openBreakLogs.length > 0) {
+      const latestOpenBreak = openBreakLogs.reduce((latest, cur) =>
+        new Date(cur.timestamp).getTime() > new Date(latest.timestamp).getTime() ? cur : latest
+      );
+      breakTime += Math.max(0, Math.floor((now - new Date(latestOpenBreak.timestamp).getTime()) / 1000));
     }
   }
 
-  if (attendanceWorkTime > activeTime) {
-    const delta = attendanceWorkTime - activeTime;
-    activeTime = attendanceWorkTime;
-    productiveTime += delta;
+  // Keep Work Time anchored to actual clocked-in Attendance + Manual Time (no double-counting Idle/Break on top)
+  if (attendanceWorkTime > 0) {
+    breakTime = Math.min(breakTime, attendanceWorkTime);
+    const remainingAfterBreak = Math.max(0, attendanceWorkTime - breakTime);
+    idleTime = Math.min(idleTime, remainingAfterBreak);
+    activeTime = Math.max(0, remainingAfterBreak - idleTime);
+    const categorizedTotal = productiveTime + unproductiveTime + neutralTime;
+    const targetTotal = remainingAfterBreak + manualTime;
+    if (targetTotal > categorizedTotal) {
+      // Unlogged active session time counts toward productive/active time
+      productiveTime += (targetTotal - categorizedTotal);
+    }
   }
 
-  const workTime = activeTime + manualTime + idleTime;
+  const workTime = activeTime + manualTime + idleTime + breakTime;
 
   const utilization =
-    workTime > 0 ? Math.round((productiveTime / workTime) * 100) : 0;
+    workTime > 0 ? Math.min(100, Math.round((productiveTime / workTime) * 100)) : 0;
 
   return {
     workTime: formatToHM(workTime),
     activeTime: formatToHM(activeTime),
     idleTime: formatToHM(idleTime),
+    breakTime: formatToHM(breakTime),
     manualTime: formatToHM(manualTime),
     productiveTime: formatToHM(productiveTime),
     unproductiveTime: formatToHM(unproductiveTime || idleTime), // Use actual UNPRODUCTIVE or fallback roughly to idle
@@ -153,12 +210,14 @@ async function calculateMetrics(
       workTime,
       activeTime,
       idleTime,
+      breakTime,
       manualTime,
       productiveTime,
       unproductiveTime: unproductiveTime || idleTime,
       neutralTime,
       utilization,
       isLive: hasLiveActiveSession,
+      isOnBreak: hasLiveBreakSession,
     },
   };
 }
@@ -256,6 +315,7 @@ async function getMetricsComparison(
       workTime: calculateDeltaKPI(ref.workTime, comp.workTime),
       activeTime: calculateDeltaKPI(ref.activeTime, comp.activeTime),
       idleTime: calculateDeltaKPI(ref.idleTime, comp.idleTime),
+      breakTime: calculateDeltaKPI(ref.breakTime, comp.breakTime),
       manualTime: calculateDeltaKPI(ref.manualTime, comp.manualTime),
       productiveTime: calculateDeltaKPI(
         ref.productiveTime,

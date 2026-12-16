@@ -362,22 +362,25 @@ const attendanceService = {
             throw new Error('No active clock-in session found');
         }
 
-        // If employee is on break, close open break log
+        // Close any open break logs unconditionally on clock-out
         const employeeInfo = await prisma.employee.findUnique({ where: { id: employeeId }, select: { status: true, organizationId: true } });
-        if (employeeInfo?.status === 'BREAK') {
-            const lastBreak = await prisma.activityLog.findFirst({
-                where: {
-                    employeeId,
-                    activityType: 'BREAK',
-                    duration: 0
-                },
-                orderBy: { timestamp: 'desc' }
-            });
+        const openBreaks = await prisma.activityLog.findMany({
+            where: {
+                employeeId,
+                activityType: 'BREAK',
+                duration: 0
+            },
+            orderBy: { timestamp: 'desc' }
+        });
 
-            if (lastBreak) {
-                const bDuration = Math.floor((now - lastBreak.timestamp) / 1000);
+        if (openBreaks.length > 0) {
+            for (let i = 0; i < openBreaks.length; i++) {
+                const brk = openBreaks[i];
+                const bDuration = (i === 0 && employeeInfo?.status === 'BREAK')
+                    ? Math.max(1, Math.floor((now - new Date(brk.timestamp).getTime()) / 1000))
+                    : 1;
                 await prisma.activityLog.update({
-                    where: { id: lastBreak.id },
+                    where: { id: brk.id },
                     data: { duration: bDuration }
                 });
             }

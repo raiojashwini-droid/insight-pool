@@ -164,7 +164,10 @@ const getEmployees = async (organizationId, filter = {}) => {
         });
         const isClockedIn = !!openAttendance;
         const isPresentToday = hasTodayAttendance || isClockedIn;
-        const isOnBreak = openAttendance ? (openAttendance.isOnBreak === true || emp.status === 'BREAK') : false;
+        const hasOpenBreakLog = (emp.activityLogs || []).some(
+            l => l.activityType === 'BREAK' && (l.duration === 0 || l.duration === null)
+        );
+        const isOnBreak = openAttendance ? (openAttendance.isOnBreak === true || emp.status === 'BREAK' || hasOpenBreakLog) : false;
         const isIdle = openAttendance ? (emp.status === 'IDLE' || emp.status === 'AFK') : false;
         const isOnline = isClockedIn && !isOnBreak && !isIdle;
 
