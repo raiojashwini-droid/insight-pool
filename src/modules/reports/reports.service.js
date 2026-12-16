@@ -1,5 +1,6 @@
 const prisma = require('../../config/db');
 const { getOrganizationId } = require('../../utils/orgId');
+const { findMatchingRule } = require('../../utils/productivityRules');
 
 const parseCsvIds = (val) => {
     if (!val) return [];
@@ -142,19 +143,19 @@ const getWorkTypeByCategory = async (organizationId, startDate, endDate, params 
     const [currentLogs, compLogs, currentActivity, compActivity, productivityRules] = await Promise.all([
         prisma.appUsageLog.findMany({
             where: currentWhere,
-            include: { employee: { select: { id: true, fullName: true, location: true, workMode: true } } }
+            include: { employee: { select: { id: true, fullName: true, location: true, workMode: true, teamId: true } } }
         }),
         prisma.appUsageLog.findMany({
             where: compWhere,
-            include: { employee: { select: { id: true, fullName: true, location: true, workMode: true } } }
+            include: { employee: { select: { id: true, fullName: true, location: true, workMode: true, teamId: true } } }
         }),
         prisma.activityLog.findMany({
             where: currentWhere,
-            include: { employee: { select: { id: true, fullName: true, location: true, workMode: true } } }
+            include: { employee: { select: { id: true, fullName: true, location: true, workMode: true, teamId: true } } }
         }),
         prisma.activityLog.findMany({
             where: compWhere,
-            include: { employee: { select: { id: true, fullName: true, location: true, workMode: true } } }
+            include: { employee: { select: { id: true, fullName: true, location: true, workMode: true, teamId: true } } }
         }),
         prisma.productivityRule.findMany({
             where: { organizationId }
@@ -163,8 +164,13 @@ const getWorkTypeByCategory = async (organizationId, startDate, endDate, params 
 
     const matchProductivityRule = (item) => {
         if (!productivityRules.length) return null;
-        const target = `${item.appName || ''} ${item.appWebsite || ''} ${item.domain || ''}`.toLowerCase();
-        return productivityRules.find(r => r.appOrDomain && target.includes(r.appOrDomain.toLowerCase())) || null;
+        return findMatchingRule(
+            productivityRules,
+            item.appName || item.appWebsite || '',
+            item.domain || '',
+            '',
+            item.employee?.teamId || null
+        );
     };
 
     // Data accumulator per category

@@ -566,9 +566,11 @@ async function getEmployeeRankings(
   const initEmp = (emp) => {
     if (!empStats[emp.id]) {
       empStats[emp.id] = {
+        id: emp.id,
         name: emp.fullName,
         initials: emp.fullName.substring(0, 2).toUpperCase(),
         team: emp.team?.name || "Unassigned",
+        role: emp.role,
         status: emp.status, // Include status here
         active: 0,
         idle: 0,

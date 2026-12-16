@@ -88,7 +88,8 @@ class ComplianceService {
                 user: {
                     select: {
                         fullName: true,
-                        email: true
+                        email: true,
+                        role: true
                     }
                 }
             },

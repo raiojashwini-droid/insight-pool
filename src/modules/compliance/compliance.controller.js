@@ -41,6 +41,8 @@ class ComplianceController {
                 }
 
                 const displayName = log.user?.fullName || log.user?.email || 'System Administrator';
+                const rawRole = (log.user?.role || parsedMetadata?.userRole || 'ADMIN').toUpperCase();
+                const formattedRole = rawRole === 'MANAGER' ? 'Manager' : rawRole === 'EMPLOYEE' ? 'Employee' : 'Admin';
 
                 return {
                     id: log.id,
@@ -53,7 +55,7 @@ class ComplianceController {
                     status: log.status,
                     ipAddress: log.ipAddress || '127.0.0.1',
                     metadata: parsedMetadata,
-                    userRole: parsedMetadata?.userRole || 'Admin'
+                    userRole: formattedRole
                 };
             });
 

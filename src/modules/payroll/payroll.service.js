@@ -160,6 +160,12 @@ const getPayrollSummary = async (organizationId, params = {}) => {
         });
     }
 
+    const prevMonthEarnings = monthlyTrends[4]?.earnings || 0;
+    const currMonthEarnings = monthlyTrends[5]?.earnings || 0;
+    const computedTrend = prevMonthEarnings > 0
+        ? Math.round(((currMonthEarnings - prevMonthEarnings) / prevMonthEarnings) * 1000) / 10
+        : 0;
+
     return {
         totalPayroll: Math.round(totalGross * 100) / 100,
         approvedPayroll: Math.round(approvedGross * 100) / 100,
@@ -168,8 +174,8 @@ const getPayrollSummary = async (organizationId, params = {}) => {
         approvedHours: Math.round(approvedHours * 100) / 100,
         avgHourlyRate: Math.round(avgRate * 10) / 10,
         staffCount: employees.length,
-        trend: 5.2,
-        avgRateTrend: 1.2,
+        trend: computedTrend,
+        avgRateTrend: 0,
         monthlyTrends
     };
 };

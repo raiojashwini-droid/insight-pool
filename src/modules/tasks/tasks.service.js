@@ -124,48 +124,67 @@ class TasksService {
         const tasks = await prisma.task.findMany({
             where,
             include: {
-                project: true,
+                project: {
+                    select: { id: true, name: true }
+                },
                 employee: {
                     select: {
                         id: true,
                         fullName: true,
                         email: true,
                         role: true,
-                        avatar: true,
-                        attendance: {
-                            take: 5,
-                            orderBy: { clockIn: 'desc' }
-                        },
-                        activityLogs: {
-                            take: 20,
-                            orderBy: { timestamp: 'desc' }
-                        }
+                        status: true
                     }
-                },
-                timeLogs: true,
-                activityLogs: true,
-                project_time_logs: true
+                }
             },
             orderBy: { createdAt: 'desc' }
         });
 
+        if (tasks.length === 0) return [];
+
+        const taskIds = tasks.map(t => t.id);
+
+        // Aggregate durations in SQL instead of fetching thousands of raw log rows per task
+        const [timeLogAggs, runningTimers, activityLogAggs, projectTimeLogAggs] = await Promise.all([
+            prisma.taskTimeLog.groupBy({
+                by: ['taskId'],
+                where: { taskId: { in: taskIds }, isRunning: false },
+                _sum: { duration: true }
+            }),
+            prisma.taskTimeLog.findMany({
+                where: { taskId: { in: taskIds }, isRunning: true },
+                select: { taskId: true, startTime: true }
+            }),
+            prisma.activityLog.groupBy({
+                by: ['taskId'],
+                where: { taskId: { in: taskIds } },
+                _sum: { duration: true }
+            }),
+            prisma.projectTimeLog.groupBy({
+                by: ['taskId'],
+                where: { taskId: { in: taskIds } },
+                _sum: { duration: true }
+            })
+        ]);
+
+        const timeLogMap = new Map(timeLogAggs.map(a => [a.taskId, a._sum.duration || 0]));
+        const activityLogMap = new Map(activityLogAggs.map(a => [a.taskId, a._sum.duration || 0]));
+        const projectTimeLogMap = new Map(projectTimeLogAggs.map(a => [a.taskId, a._sum.duration || 0]));
+        const runningMap = new Map();
+        const nowMs = Date.now();
+        runningTimers.forEach(rt => {
+            if (rt.startTime) {
+                const secs = Math.max(0, Math.floor((nowMs - new Date(rt.startTime).getTime()) / 1000));
+                runningMap.set(rt.taskId, (runningMap.get(rt.taskId) || 0) + secs);
+            }
+        });
+
         return tasks.map(task => {
-            // 1. Task time logs (including live running timer!)
-            let timeLogsSec = (task.timeLogs || []).reduce((acc, log) => {
-                if (log.isRunning && log.startTime) {
-                    const runningSecs = Math.max(0, Math.floor((Date.now() - new Date(log.startTime).getTime()) / 1000));
-                    return acc + runningSecs;
-                }
-                return acc + (log.duration || 0);
-            }, 0);
+            const timeLogsSec = (timeLogMap.get(task.id) || 0) + (runningMap.get(task.id) || 0);
+            const activityLogsSec = activityLogMap.get(task.id) || 0;
+            const projectTimeLogsSec = projectTimeLogMap.get(task.id) || 0;
 
-            // 2. Task direct activity logs
-            let activityLogsSec = (task.activityLogs || []).reduce((acc, log) => acc + (log.duration || 0), 0);
-
-            // 3. Task project time logs
-            let projectTimeLogsSec = (task.project_time_logs || []).reduce((acc, log) => acc + (log.duration || 0), 0);
-
-            let actualSeconds = timeLogsSec + activityLogsSec + projectTimeLogsSec;
+            const actualSeconds = timeLogsSec + activityLogsSec + projectTimeLogsSec;
 
             // Friendly formatted time display (e.g. "1h 30m", "45m", "0h")
             let timeSpent = '0h';

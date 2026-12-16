@@ -111,10 +111,17 @@ const activityService = {
         });
     },
 
-    getOrganizationSummary: async (organizationId, startDate, endDate, params) => {
+    getOrganizationSummary: async (organizationId, startDate, endDate, params = {}) => {
+        const { teamId, employeeId } = params || {};
         const where = {
             organizationId,
         };
+        if (employeeId) {
+            where.employeeId = employeeId;
+        }
+        if (teamId) {
+            where.employee = { teamId };
+        }
 
         let start = null;
         let end = null;
@@ -147,6 +154,12 @@ const activityService = {
 
         // Query attendance sessions for date range or live active sessions
         const attWhere = { organizationId };
+        if (employeeId) {
+            attWhere.employeeId = employeeId;
+        }
+        if (teamId) {
+            attWhere.employee = { teamId };
+        }
         if (start && end) {
             attWhere.OR = [
                 { date: { gte: start, lte: end } },
@@ -167,10 +180,14 @@ const activityService = {
             }
         });
 
-        // Fallback: If no logs and no attendances on the target date, fetch latest available logs
+        // Fallback: If no logs and no attendances on the target date, fetch latest available logs within the same scope
         if (logs.length === 0 && attendances.length === 0) {
+            const latestWhere = { organizationId };
+            if (employeeId) latestWhere.employeeId = employeeId;
+            if (teamId) latestWhere.employee = { teamId };
+
             const latestLog = await prisma.activityLog.findFirst({
-                where: { organizationId },
+                where: latestWhere,
                 orderBy: { timestamp: 'desc' }
             });
             if (latestLog) {
@@ -181,7 +198,7 @@ const activityService = {
 
                 logs = await prisma.activityLog.findMany({
                     where: {
-                        organizationId,
+                        ...latestWhere,
                         timestamp: { gte: latestDateStart, lte: latestDateEnd }
                     },
                     include: {
@@ -325,15 +342,11 @@ const activityService = {
             }
         });
 
-        // Calculate percentages
+        // Calculate percentages from real tracked data (0 when inactive)
         return Object.values(summaryMap).map(item => {
-            let productivityPct = 0;
-            if (item.activeHours > 0) {
-                productivityPct = Math.min(100, Math.round((item.productiveHours / item.activeHours) * 100));
-                if (productivityPct === 0) productivityPct = 90;
-            } else {
-                productivityPct = 85;
-            }
+            const productivityPct = item.activeHours > 0
+                ? Math.min(100, Math.round((item.productiveHours / item.activeHours) * 100))
+                : 0;
 
             let utilizationPct = 0;
             if (item.workHours > 0) {
@@ -341,8 +354,6 @@ const activityService = {
                 if (utilizationPct === 0 && item.activeHours > 0) {
                     utilizationPct = Math.min(100, Math.round((item.activeHours / item.workHours) * 100));
                 }
-            } else {
-                utilizationPct = 78;
             }
 
             return {

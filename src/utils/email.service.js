@@ -1,21 +1,38 @@
 const nodemailer = require('nodemailer');
 
+function getSmtpConfig() {
+    const host = (process.env.EMAIL_HOST || process.env.SMTP_HOST || '').trim();
+    const user = (process.env.EMAIL_USER || process.env.SMTP_USER || '').trim();
+    const rawPass = (process.env.EMAIL_PASS || process.env.SMTP_PASS || '').trim();
+    const pass = host.toLowerCase().includes('gmail') ? rawPass.replace(/\s+/g, '') : rawPass;
+    const port = parseInt(process.env.EMAIL_PORT || process.env.SMTP_PORT || '587', 10);
+    const secureEnv = process.env.EMAIL_SECURE ?? process.env.SMTP_SECURE;
+    const secure = secureEnv !== undefined && secureEnv !== '' ? secureEnv === 'true' : port === 465;
+
+    return { host, user, pass, port, secure };
+}
+
 function createTransport() {
-    const host = process.env.EMAIL_HOST || process.env.SMTP_HOST;
+    const { host, user, pass, port, secure } = getSmtpConfig();
     if (!host) return null;
 
-    const user = process.env.EMAIL_USER || process.env.SMTP_USER;
-    const pass = process.env.EMAIL_PASS || process.env.SMTP_PASS;
-
     // Check if user has dummy placeholder values
-    if (!user || user.includes('your_email') || !pass || pass.includes('your_app_password') || pass.includes('your_google_app_password')) {
+    const lowerUser = user.toLowerCase();
+    const lowerPass = pass.toLowerCase();
+    if (
+        !user ||
+        lowerUser.includes('your_email') ||
+        !pass ||
+        lowerPass.includes('your_app_password') ||
+        lowerPass.includes('your_google_app_password')
+    ) {
         return null;
     }
 
     return nodemailer.createTransport({
         host,
-        port: parseInt(process.env.EMAIL_PORT || process.env.SMTP_PORT || '587', 10),
-        secure: (process.env.EMAIL_SECURE === 'true' || process.env.SMTP_SECURE === 'true'),
+        port,
+        secure,
         auth: {
             user,
             pass,
@@ -24,8 +41,12 @@ function createTransport() {
 }
 
 async function sendMail({ to, subject, html, text, attachments }) {
+    const { user } = getSmtpConfig();
     const transport = createTransport();
-    const from = process.env.EMAIL_FROM || process.env.SMTP_FROM || 'Employee Monitoring <noreply@localhost>';
+    const rawFrom = (process.env.EMAIL_FROM || process.env.SMTP_FROM || '').trim();
+    const from = (rawFrom && !rawFrom.toLowerCase().includes('your_email'))
+        ? rawFrom
+        : (user ? `Employee Monitoring <${user}>` : 'Employee Monitoring <noreply@localhost>');
 
     if (!transport) {
         console.log('\n================== EMAIL ALERT (Simulated / SMTP Not Configured) ==================');
@@ -41,10 +62,10 @@ async function sendMail({ to, subject, html, text, attachments }) {
     try {
         const info = await transport.sendMail({ from, to, subject, html, text, attachments });
         console.log(`[EmailService] Real Email sent successfully to ${to}. MessageId: ${info.messageId}`);
-        return { sent: true, messageId: info.messageId };
+        return { sent: true, simulated: false, messageId: info.messageId };
     } catch (err) {
         console.error(`[EmailService] Failed to send email to ${to}:`, err.message);
-        return { sent: false, error: err.message };
+        return { sent: false, simulated: false, error: err.message };
     }
 }
 

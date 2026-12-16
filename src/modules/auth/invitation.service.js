@@ -45,7 +45,48 @@ const sendInvitation = async (email, role, organizationId, fullName, employeeId 
     }
 
     const setupLink = `${FRONTEND_URL}/setup-password?token=${token}`;
-    return { setupLink };
+    const displayName = fullName || email;
+    const roleLabel = (role || 'EMPLOYEE').toLowerCase();
+
+    const subject = 'You are invited to join Employee Monitoring';
+    const text = [
+        `Hello ${displayName},`,
+        '',
+        `You have been invited as a ${roleLabel} to your organization's Employee Monitoring workspace.`,
+        '',
+        `Open this link to set up your account and password: ${setupLink}`,
+        '',
+        `Work email: ${email}`,
+        'This link expires in 7 days.',
+    ].join('\n');
+
+    const html = `
+        <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;color:#1e293b">
+            <h2 style="color:#4f46e5">Workspace Account Invitation</h2>
+            <p>Hello <strong>${displayName}</strong>,</p>
+            <p>You have been invited as a <strong>${roleLabel}</strong> to your organization's Employee Monitoring workspace.</p>
+            <p style="margin:24px 0">
+                <a href="${setupLink}" style="background:#4f46e5;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:bold;display:inline-block">
+                    Complete Account Setup
+                </a>
+            </p>
+            <p><strong>Your work email:</strong><br/><code>${email}</code></p>
+            <p style="font-size:12px;color:#64748b">
+                Or copy and paste this link into your browser:<br/>
+                <a href="${setupLink}">${setupLink}</a>
+            </p>
+            <p style="font-size:12px;color:#94a3b8">This invitation link expires in 7 days.</p>
+        </div>
+    `;
+
+    const mailResult = await sendMail({ to: email, subject, html, text });
+
+    return {
+        setupLink,
+        emailSent: Boolean(mailResult.sent),
+        emailSimulated: Boolean(mailResult.simulated),
+        emailError: mailResult.error || null,
+    };
 };
 
 /**
@@ -101,8 +142,9 @@ const sendEmployeeAgentInvitation = async ({ email, fullName, organizationId, wo
         setupLink: agentSetupLink,
         agentDownloadLink,
         deepLink,
-        emailSent: mailResult.sent,
-        emailSimulated: mailResult.simulated,
+        emailSent: Boolean(mailResult.sent),
+        emailSimulated: Boolean(mailResult.simulated),
+        emailError: mailResult.error || null,
     };
 };
 

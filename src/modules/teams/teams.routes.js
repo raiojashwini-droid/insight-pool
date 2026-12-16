@@ -5,7 +5,7 @@ const authMiddleware = require('../../middlewares/auth.middleware');
 const roleMiddleware = require('../../middlewares/role.middleware');
 
 router.get('/', authMiddleware, teamsController.getTeams);
-router.post('/', authMiddleware, roleMiddleware(['ADMIN']), teamsController.createTeam);
+router.post('/', authMiddleware, roleMiddleware(['ADMIN', 'MANAGER']), teamsController.createTeam);
 router.put('/:id', authMiddleware, roleMiddleware(['ADMIN', 'MANAGER']), teamsController.updateTeam);
 router.delete('/:id', authMiddleware, roleMiddleware(['ADMIN']), teamsController.deleteTeam);
 

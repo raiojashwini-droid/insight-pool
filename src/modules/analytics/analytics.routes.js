@@ -10,5 +10,6 @@ router.get('/timeline', analyticsController.getTimeline);
 router.get('/top-employees', analyticsController.getTopEmployees);
 router.get('/top-teams', analyticsController.getTopTeams);
 router.get('/category-breakdown', analyticsController.getCategoryBreakdown);
+router.get('/timechamp-insights', analyticsController.getTimeChampInsights);
 
 module.exports = router;

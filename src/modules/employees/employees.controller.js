@@ -150,18 +150,17 @@ const inviteEmployee = async (req, res, next) => {
                     workMode: validatedData.location || 'Remote',
                 });
             } else {
-                const { setupLink } = await invitationService.sendInvitation(
+                inviteResult = await invitationService.sendInvitation(
                     validatedData.email,
                     role,
                     validatedData.organizationId,
                     validatedData.fullName,
                     employee.id
                 );
-                inviteResult = { setupLink };
             }
         } catch (inviteErr) {
             console.warn('[InviteEmployee] Email delivery skipped/simulated:', inviteErr.message);
-            inviteResult = { emailSent: false, emailSimulated: true };
+            inviteResult = { emailSent: false, emailSimulated: true, emailError: inviteErr.message };
         }
 
         return res.status(201).json({

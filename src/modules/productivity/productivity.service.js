@@ -179,7 +179,8 @@ const productivityService = {
             prisma.activityLog.findMany({
                 where: {
                     organizationId,
-                    ...(startDate || endDate ? { timestamp: where.timestamp } : {})
+                    ...(startDate || endDate ? { timestamp: where.timestamp } : {}),
+                    ...(teamId ? { employee: { teamId } } : {})
                 },
                 select: { appWebsite: true, duration: true, productivity: true }
             })

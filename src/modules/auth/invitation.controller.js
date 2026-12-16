@@ -8,7 +8,13 @@ const sendInvitation = async (req, res) => {
             return res.status(403).json({ message: 'Only admins can send invitations' });
         }
         const result = await invitationService.sendInvitation(email, role, organizationId);
-        res.json({ message: 'Invitation sent successfully', setupLink: result.setupLink });
+        res.json({
+            message: result.emailSent ? 'Invitation sent successfully' : 'Invitation link created',
+            setupLink: result.setupLink,
+            emailSent: result.emailSent,
+            emailSimulated: result.emailSimulated,
+            emailError: result.emailError,
+        });
     } catch (error) {
         res.status(500).json({ message: error.message });
     }

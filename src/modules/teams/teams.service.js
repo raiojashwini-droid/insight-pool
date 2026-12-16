@@ -8,6 +8,9 @@ class TeamsService {
                 organizationId,
                 ...filter
             },
+            orderBy: {
+                name: 'asc'
+            },
             include: {
                 _count: {
                     select: { employees: true }
@@ -32,8 +35,25 @@ class TeamsService {
     }
 
     async createTeam(data) {
+        const normalizedName = (data.name || '').trim();
+        const existingTeams = await prisma.team.findMany({
+            where: { organizationId: data.organizationId },
+            select: { id: true, name: true }
+        });
+        const duplicate = existingTeams.find(
+            (t) => t.name.trim().toLowerCase() === normalizedName.toLowerCase()
+        );
+        if (duplicate) {
+            const err = new Error(`Department / Team "${duplicate.name}" already exists.`);
+            err.statusCode = 409;
+            throw err;
+        }
+
         const team = await prisma.team.create({
-            data
+            data: {
+                ...data,
+                name: normalizedName
+            }
         });
 
         // Emit real-time event
