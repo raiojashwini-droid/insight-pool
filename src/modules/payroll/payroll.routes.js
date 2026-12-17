@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { access } = require('../../middlewares/access.middleware');
 const payrollController = require('./payroll.controller');
 const invoiceController = require('./invoice.controller');
 const cloudPayrollController = require('./cloudPayroll.controller');
@@ -9,9 +10,9 @@ const roleMiddleware = require('../../middlewares/role.middleware');
 router.use(authMiddleware);
 router.use(roleMiddleware(['ADMIN', 'MANAGER']));
 
-router.get('/summary', payrollController.getPayrollSummary);
-router.get('/records', payrollController.getPayrollRecords);
-router.post('/email-slip', payrollController.emailPayslip);
+router.get('/summary', access(), payrollController.getPayrollSummary);
+router.get('/records', access(), payrollController.getPayrollRecords);
+router.post('/email-slip', access(), payrollController.emailPayslip);
 
 // Direct Cloud Payroll Integrations (Gusto, ADP, QuickBooks)
 router.get('/integrations/status', cloudPayrollController.getAllStatus);

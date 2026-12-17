@@ -39,7 +39,7 @@ exports.updateReport = async (req, res) => {
         res.json({ success: true, data: report });
     } catch (error) {
         console.error('Error updating email report:', error);
-        res.status(500).json({ success: false, message: 'Failed to update email report' });
+        res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : 'Failed to update email report' });
     }
 };
 
@@ -50,7 +50,7 @@ exports.deleteReport = async (req, res) => {
         res.json({ success: true, message: 'Email report deleted successfully' });
     } catch (error) {
         console.error('Error deleting email report:', error);
-        res.status(500).json({ success: false, message: 'Failed to delete email report' });
+        res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : 'Failed to delete email report' });
     }
 };
 

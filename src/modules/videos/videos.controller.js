@@ -4,6 +4,7 @@ const prisma = require('../../config/db');
 const fs = require('fs');
 const path = require('path');
 const { uploadVideoBuffer, deleteVideoByUrl } = require('../../utils/imageStorage');
+const { signUploadUrls } = require('../../utils/signedUploads');
 
 const videosController = {
     // POST /api/videos — Upload a video recording from the WebTrackerAgent or Screen Recorder
@@ -82,7 +83,7 @@ const videosController = {
                 const { getIO } = require('../../socket/server');
                 const io = getIO();
                 if (io) {
-                    io.to(`org_${organizationId}`).emit('video:new', record);
+                    io.to(`org_${organizationId}`).emit('video:new', signUploadUrls(record));
                 }
             } catch (sockErr) {
                 console.warn('[VideosController] Socket broadcast error:', sockErr.message);

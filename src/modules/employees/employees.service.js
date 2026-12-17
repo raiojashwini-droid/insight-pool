@@ -97,7 +97,7 @@ const getEmployees = async (organizationId, filter = {}) => {
                 where: {
                     status: { in: ['IN_OPERATIONS', 'QUALITY_ASSURANCE'] }
                 },
-                include: { project: true },
+                include: { project: { select: { id: true, name: true } } },
                 take: 1
             },
             shifts: {

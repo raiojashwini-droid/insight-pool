@@ -3,6 +3,7 @@ const { successResponse, errorResponse } = require('../../utils/response');
 const { getOrganizationId } = require('../../utils/orgId');
 const prisma = require('../../config/db');
 const { uploadImageBuffer } = require('../../utils/imageStorage');
+const { signUploadUrls } = require('../../utils/signedUploads');
 
 const screenshotsController = {
     // POST /api/screenshots
@@ -52,12 +53,12 @@ const screenshotsController = {
                         where: { id: employeeId },
                         include: { team: true }
                     });
-                    io.to(`org_${organizationId}`).emit('screenshot:new', {
+                    io.to(`org_${organizationId}`).emit('screenshot:new', signUploadUrls({
                         ...screenshot,
                         employee: emp?.fullName || 'Employee',
                         team: emp?.team?.name || 'General',
                         timestamp: screenshot.capturedAt
-                    });
+                    }));
                 }
             } catch (socketErr) {
                 console.error('[ScreenshotsController] Socket broadcast error:', socketErr.message);

@@ -1,18 +1,80 @@
 const prisma = require('../../config/db');
 const { getIO } = require('../../socket/server');
 
+const PROJECT_STATUSES = ['PLANNED', 'ACTIVE', 'ON_HOLD', 'COMPLETED'];
+const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
+
+/**
+ * Validate the client, status, date and manager fields.
+ * A field that was not sent is left out; an empty value clears it.
+ */
+async function projectDetails(data, organizationId, existing = {}) {
+    const details = {};
+
+    if (data.clientName !== undefined) {
+        const clientName = String(data.clientName || '').trim();
+        if (clientName.length > 150) throw badRequest('Client name is too long');
+        details.clientName = clientName || null;
+    }
+
+    if (data.status !== undefined && data.status !== '') {
+        if (!PROJECT_STATUSES.includes(data.status)) throw badRequest('Invalid project status');
+        details.status = data.status;
+    }
+
+    for (const field of ['startDate', 'dueDate']) {
+        if (data[field] === undefined) continue;
+        const date = data[field] ? new Date(data[field]) : null;
+        if (date && Number.isNaN(date.getTime())) throw badRequest('Invalid date');
+        details[field] = date;
+    }
+    const start = details.startDate !== undefined ? details.startDate : existing.startDate;
+    const due = details.dueDate !== undefined ? details.dueDate : existing.dueDate;
+    if (start && due && due < start) throw badRequest('Deadline cannot be before the start date');
+
+    if (data.managerId !== undefined) {
+        if (!data.managerId) {
+            details.managerId = null;
+        } else if (data.managerId !== existing.managerId) {
+            const manager = await prisma.employee.findUnique({
+                where: { id: String(data.managerId) },
+                select: { organizationId: true, role: true, status: true }
+            });
+            if (!manager || manager.organizationId !== organizationId
+                || !['ADMIN', 'MANAGER'].includes(manager.role) || manager.status === 'DEACTIVATED') {
+                throw badRequest('Project manager must be an active Admin or Manager');
+            }
+            details.managerId = String(data.managerId);
+        }
+    }
+
+    return details;
+}
+
+const detailFields = (project) => ({
+    clientName: project.clientName || null,
+    status: project.status,
+    startDate: project.startDate,
+    dueDate: project.dueDate,
+    managerId: project.managerId || null,
+    managerName: project.manager?.fullName || null
+});
+
 class ProjectsService {
     async createProject(data, organizationId) {
         const { name, billRate, employeeIds } = data;
+        const details = await projectDetails(data, organizationId);
 
         return await prisma.$transaction(async (tx) => {
             const project = await tx.project.create({
+                include: { manager: { select: { fullName: true } } },
                 data: {
                     name,
                     description: data.description,
                     billableRate: parseFloat(billRate) || 0,
                     budget: parseFloat(data.budget) || 0,
                     organizationId,
+                    ...details,
                 },
             });
 
@@ -35,6 +97,7 @@ class ProjectsService {
                 manualTime: '00:00',
                 billRate: project.billableRate,
                 totalCosts: (parseFloat(data.budget) || 0).toFixed(2),
+                ...detailFields(project),
             };
 
             // Emit real-time event
@@ -71,6 +134,7 @@ class ProjectsService {
         let projects = await prisma.project.findMany({
             where,
             include: {
+                manager: { select: { fullName: true } },
                 assignments: {
                     include: {
                         employee: true,
@@ -95,58 +159,17 @@ class ProjectsService {
             },
         });
 
-        // Fallback for employee: If nothing matched, check employee's organization
-        if (filter.employeeId && projects.length === 0) {
-            const emp = await prisma.employee.findUnique({
-                where: { id: filter.employeeId },
-                select: { id: true, organizationId: true, fullName: true }
-            });
+        const viewer = filter.viewerEmployeeId;
 
-            if (emp) {
-                // Check if any project exists in their organization
-                const orgProjects = await prisma.project.findMany({
-                    where: { organizationId: emp.organizationId },
-                    include: {
-                        assignments: { include: { employee: true } },
-                        tasks: { include: { employee: { select: { id: true, fullName: true, avatar: true } }, timeLogs: true } },
-                        timeLogs: true,
-                        _count: { select: { tasks: true } }
-                    }
-                });
-
-                // Check if any task in org matched employee's name (case-insensitive)
-                const nameMatched = orgProjects.filter(p => 
-                    p.tasks.some(t => t.employee && t.employee.fullName?.toLowerCase() === emp.fullName?.toLowerCase())
-                );
-
-                if (nameMatched.length > 0) {
-                    projects = nameMatched;
-                } else if (orgProjects.length > 0) {
-                    // If projects exist in the org, ensure the employee is assigned so they can view and work on them
-                    for (const p of orgProjects) {
-                        await prisma.projectAssignment.create({
-                            data: {
-                                projectId: p.id,
-                                employeeId: filter.employeeId
-                            }
-                        }).catch(() => {});
-                    }
-
-                    // Re-fetch assigned projects
-                    projects = await prisma.project.findMany({
-                        where: { id: { in: orgProjects.map(p => p.id) } },
-                        include: {
-                            assignments: { include: { employee: true } },
-                            tasks: { include: { employee: { select: { id: true, fullName: true, avatar: true } }, timeLogs: true } },
-                            timeLogs: true,
-                            _count: { select: { tasks: true } }
-                        }
-                    });
+        return projects.map(fullProject => {
+            const project = viewer
+                ? {
+                    ...fullProject,
+                    tasks: (fullProject.tasks || []).filter(t => t.employeeId === viewer),
+                    timeLogs: (fullProject.timeLogs || []).filter(log => log.employeeId === viewer),
+                    _count: undefined
                 }
-            }
-        }
-
-        return projects.map(project => {
+                : fullProject;
             const projectTimeLogsSec = (project.timeLogs || []).reduce((acc, log) => acc + (log.duration || 0), 0);
             const taskTimeLogsSec = (project.tasks || []).reduce((acc, t) => {
                 const logsSec = (t.timeLogs || []).reduce((sum, tl) => sum + (tl.duration || 0), 0);
@@ -166,7 +189,7 @@ class ProjectsService {
             // Combine both project assignments and task assignees
             const allAssigneeIds = new Set([
                 ...project.assignments.map(a => a.employeeId),
-                ...project.tasks.map(t => t.employeeId).filter(Boolean)
+                ...fullProject.tasks.map(t => t.employeeId).filter(Boolean)
             ]);
 
             const completedTasks = (project.tasks || []).filter(t => t.status === 'FINALIZED').length;
@@ -177,11 +200,11 @@ class ProjectsService {
 
             const assignedEmployees = [
                 ...project.assignments.map(a => a.employee?.fullName).filter(Boolean),
-                ...project.tasks.map(t => t.employee?.fullName).filter(Boolean)
+                ...fullProject.tasks.map(t => t.employee?.fullName).filter(Boolean)
             ];
             const uniqueAssigneeNames = Array.from(new Set(assignedEmployees));
 
-            return {
+            const result = {
                 id: project.id,
                 projectName: project.name,
                 name: project.name,
@@ -203,7 +226,15 @@ class ProjectsService {
                 billableRate: project.billableRate || 0,
                 totalCosts: (project.budget ?? 0).toFixed(2),
                 description: project.description,
+                ...detailFields(project),
             };
+
+            if (viewer) {
+                delete result.billRate;
+                delete result.billableRate;
+                delete result.totalCosts;
+            }
+            return result;
         });
     }
 
@@ -255,6 +286,12 @@ class ProjectsService {
 
     async updateProject(id, data) {
         const { name, billRate, employeeIds } = data;
+        const existing = await prisma.project.findUnique({
+            where: { id },
+            select: { organizationId: true, startDate: true, dueDate: true, managerId: true }
+        });
+        if (!existing) throw Object.assign(new Error('Project not found'), { statusCode: 404 });
+        const details = await projectDetails(data, existing.organizationId, existing);
 
         return await prisma.$transaction(async (tx) => {
             // Update project basic info
@@ -263,8 +300,10 @@ class ProjectsService {
                 data: {
                     name,
                     description: data.description,
-                    billableRate: parseFloat(billRate) || 0,
-                    budget: parseFloat(data.budget) || 0,
+                    // Omitted values keep what is already saved
+                    billableRate: billRate === undefined || billRate === '' ? undefined : parseFloat(billRate) || 0,
+                    budget: data.budget === undefined || data.budget === '' ? undefined : parseFloat(data.budget) || 0,
+                    ...details,
                 },
             });
 
@@ -288,6 +327,7 @@ class ProjectsService {
             const fullProject = await tx.project.findUnique({
                 where: { id },
                 include: {
+                    manager: { select: { fullName: true } },
                     assignments: { include: { employee: true } },
                     tasks: {
                         include: {
@@ -328,6 +368,7 @@ class ProjectsService {
                 billRate: fullProject.billableRate,
                 totalCosts: (fullProject.budget ?? 0).toFixed(2),
                 description: fullProject.description,
+                ...detailFields(fullProject),
             };
 
             // Emit real-time event
@@ -342,9 +383,20 @@ class ProjectsService {
 
     async deleteProject(id) {
         return await prisma.$transaction(async (tx) => {
+            // Recorded work must never be erased by deleting a project
+            const recorded = await Promise.all([
+                tx.projectTimeLog.count({ where: { projectId: id } }),
+                tx.taskTimeLog.count({ where: { task: { projectId: id } } }),
+                tx.activityLog.count({ where: { task: { projectId: id } } })
+            ]);
+            if (recorded.some(count => count > 0)) {
+                const err = new Error('Cannot delete a project that has recorded time');
+                err.statusCode = 400;
+                throw err;
+            }
+
             // Delete related entries first
             await tx.projectAssignment.deleteMany({ where: { projectId: id } });
-            await tx.projectTimeLog.deleteMany({ where: { projectId: id } });
             await tx.task.deleteMany({ where: { projectId: id } }); // Optional, but tasks usually belong to projects
             
             const project = await tx.project.delete({

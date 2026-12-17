@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "main": "src/server.js",
   "scripts": {
+    "test": "node tests/run.js",
     "start": "prisma generate && node src/server.js",
     "dev": "nodemon src/server.js",
     "build": "prisma generate",
@@ -21,6 +22,7 @@
     "multer": "^2.1.1",
     "node-cron": "^4.2.1",
     "nodemailer": "^8.0.2",
+    "openai": "^7.77.0",
     "pdfkit": "^0.20.2",
     "sharp": "^0.34.5",
     "socket.io": "^4.8.3",

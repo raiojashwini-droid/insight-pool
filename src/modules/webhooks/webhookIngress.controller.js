@@ -17,7 +17,7 @@ const webhookIngressController = {
     getLogs: async (req, res) => {
         try {
             const { provider } = req.query;
-            const logs = webhookIngressEngine.getLogs(provider);
+            const logs = webhookIngressEngine.getLogs(provider, req.user.organizationId);
             return successResponse(res, logs, 'Webhook ingress logs retrieved');
         } catch (err) {
             return errorResponse(res, err.message, 500);

@@ -55,6 +55,12 @@ class ProjectsController {
 
             console.log(`[ProjectsController.getProjects] userRole: ${role}, effectiveEmployeeId: ${effectiveEmployeeId}, org: ${organizationId}`);
 
+            // Employees get no money fields and only their own tasks and time
+            if (isEmployeeRole) {
+                if (!effectiveEmployeeId) return successResponse(res, [], 'Projects fetched successfully');
+                filter.viewerEmployeeId = effectiveEmployeeId;
+            }
+
             const projects = await projectsService.getProjects(organizationId, filter);
             return successResponse(res, projects, 'Projects fetched successfully');
         } catch (error) {

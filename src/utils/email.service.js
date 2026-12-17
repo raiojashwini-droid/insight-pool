@@ -1,4 +1,46 @@
 const nodemailer = require('nodemailer');
+const axios = require('axios');
+
+const BREVO_URL = 'https://api.brevo.com/v3/smtp/email';
+
+/**
+ * Send through Brevo's HTTP API (used instead of SMTP when BREVO_API_KEY is set).
+ */
+async function sendViaBrevo(apiKey, from, { to, subject, html, text, attachments }) {
+    // "Name <email>" or a plain address
+    const match = from.match(/^\s*(.*?)\s*<([^>]+)>\s*$/);
+    const sender = match
+        ? { email: match[2].trim(), ...(match[1] ? { name: match[1].replace(/^"|"$/g, '') } : {}) }
+        : { email: from };
+
+    const recipients = (Array.isArray(to) ? to : String(to || '').split(','))
+        .map((address) => address.trim())
+        .filter(Boolean)
+        .map((email) => ({ email }));
+
+    const body = { sender, to: recipients, subject };
+    if (html) body.htmlContent = html;
+    if (text) body.textContent = text;
+    if (attachments?.length) {
+        body.attachment = attachments.map((a) => ({
+            name: a.filename,
+            content: Buffer.from(a.content).toString('base64'),
+        }));
+    }
+
+    try {
+        const { data } = await axios.post(BREVO_URL, body, {
+            headers: { 'api-key': apiKey, accept: 'application/json' },
+            timeout: 20000,
+        });
+        console.log(`[EmailService] Email sent via Brevo to ${to}. MessageId: ${data?.messageId}`);
+        return { sent: true, simulated: false, messageId: data?.messageId };
+    } catch (err) {
+        const reason = err.response?.data?.message || err.message;
+        console.error(`[EmailService] Brevo failed to send email to ${to}:`, reason);
+        return { sent: false, simulated: false, error: `Brevo: ${reason}` };
+    }
+}
 
 function getSmtpConfig() {
     const host = (process.env.EMAIL_HOST || process.env.SMTP_HOST || '').trim();
@@ -47,6 +89,11 @@ async function sendMail({ to, subject, html, text, attachments }) {
     const from = (rawFrom && !rawFrom.toLowerCase().includes('your_email'))
         ? rawFrom
         : (user ? `Employee Monitoring <${user}>` : 'Employee Monitoring <noreply@localhost>');
+
+    const brevoApiKey = (process.env.BREVO_API_KEY || '').trim();
+    if (brevoApiKey) {
+        return sendViaBrevo(brevoApiKey, from, { to, subject, html, text, attachments });
+    }
 
     if (!transport) {
         console.log('\n================== EMAIL ALERT (Simulated / SMTP Not Configured) ==================');

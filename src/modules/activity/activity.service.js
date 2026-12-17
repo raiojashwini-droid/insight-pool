@@ -962,7 +962,8 @@ const activityService = {
             totalEmployees: employees.length,
             employeeTimelines,
             hourlyDistribution,
-            projectsSummary
+            // Organization-wide project costs are for admins and managers only
+            projectsSummary: requester?.role === 'EMPLOYEE' ? { totalBillableCost: null, projectsList: [] } : projectsSummary
         };
     }
 };

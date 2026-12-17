@@ -22,7 +22,14 @@ exports.getReports = async (organizationId) => {
     });
 };
 
+// A report can only be changed by the company that owns it
+const assertOwnReport = async (id, organizationId) => {
+    const report = organizationId && await prisma.emailReport.findFirst({ where: { id, organizationId }, select: { id: true } });
+    if (!report) throw Object.assign(new Error('Email report not found'), { statusCode: 404 });
+};
+
 exports.updateReport = async (id, data, organizationId) => {
+    await assertOwnReport(id, organizationId);
     return await prisma.emailReport.update({
         where: { id: id },
         data: {
@@ -37,6 +44,7 @@ exports.updateReport = async (id, data, organizationId) => {
 };
 
 exports.deleteReport = async (id, organizationId) => {
+    await assertOwnReport(id, organizationId);
     return await prisma.emailReport.delete({
         where: { id: id }
     });

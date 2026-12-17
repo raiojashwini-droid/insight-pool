@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const roleMiddleware = require('../../middlewares/role.middleware');
 const integrationsController = require('./integrations.controller');
 const authMiddleware = require('../../middlewares/auth.middleware');
 
@@ -8,6 +9,7 @@ router.post('/webhooks/:provider', integrationsController.handleWebhook);
 
 // Protected routes (require JWT auth)
 router.use(authMiddleware);
+router.use(roleMiddleware(['ADMIN']));
 
 // Connector foundation endpoints (Jira, ClickUp)
 router.post('/connectors/:provider/test', integrationsController.testConnector);

@@ -2,7 +2,39 @@ const prisma = require('../../config/db');
 const { getIO } = require('../../socket/server');
 const crypto = require('crypto');
 
+const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
+
+/** Description and estimate; a field that was not sent is left unchanged */
+function taskDetailFields({ description, estimatedHours }) {
+    const fields = {};
+    if (description !== undefined) {
+        const text = String(description || '').trim();
+        if (text.length > 5000) throw badRequest('Description is too long');
+        fields.description = text || null;
+    }
+    if (estimatedHours !== undefined) {
+        const empty = estimatedHours === null || estimatedHours === '';
+        const hours = empty ? null : Number(estimatedHours);
+        if (!empty && !(Number.isFinite(hours) && hours > 0)) throw badRequest('Estimated hours must be greater than zero');
+        fields.estimatedHours = hours;
+    }
+    return fields;
+}
+
 class TasksService {
+    /** Which tasks a manager can see: unassigned, their team's, and ones they created */
+    async managerScope(managerEmployeeId) {
+        const manager = managerEmployeeId
+            ? await prisma.employee.findUnique({ where: { id: managerEmployeeId }, select: { teamId: true } })
+            : null;
+        return [
+            { employeeId: null },
+            { employee: { role: { not: 'ADMIN' }, ...(manager?.teamId ? { teamId: manager.teamId } : {}) } },
+            // Never add this without an id: Prisma would treat it as "match everything"
+            ...(managerEmployeeId ? [{ createdById: managerEmployeeId }] : [])
+        ];
+    }
+
     /**
      * Record a stage transition in task_status_history
      */
@@ -23,7 +55,18 @@ class TasksService {
         }
     }
 
-    async createTask(data, organizationId) {
+    /** A manager may change only the tasks that appear in their own list */
+    async assertManagerCanChange(id, managerEmployeeId) {
+        const task = await prisma.task.findFirst({
+            where: { id, OR: await this.managerScope(managerEmployeeId) },
+            select: { id: true }
+        });
+        if (!task) {
+            throw Object.assign(new Error('You can only change tasks of your team or tasks you created'), { statusCode: 403 });
+        }
+    }
+
+    async createTask(data, organizationId, createdById) {
         const { name, projectId, employeeId, priority, dueDate, status } = data;
 
         if (!organizationId) {
@@ -41,6 +84,7 @@ class TasksService {
             }
         }
         const taskStatus = status || 'BACKLOG';
+        const details = taskDetailFields(data);
 
         const task = await prisma.task.create({
             data: {
@@ -48,6 +92,8 @@ class TasksService {
                 priority: priority || 'MEDIUM',
                 status: taskStatus,
                 dueDate: dueDate ? new Date(dueDate) : null,
+                ...details,
+                ...(createdById && { createdBy: { connect: { id: createdById } } }),
                 project: {
                     connect: { id: projectId }
                 },
@@ -94,31 +140,7 @@ class TasksService {
         }
 
         if (requester?.role === 'MANAGER') {
-            const manager = await prisma.employee.findUnique({
-                where: { id: requester.employeeId },
-                select: { teamId: true }
-            });
-            if (manager?.teamId) {
-                where.AND = [
-                    ...(where.AND || []),
-                    {
-                        OR: [
-                            { employeeId: null },
-                            { employee: { role: { not: 'ADMIN' }, teamId: manager.teamId } }
-                        ]
-                    }
-                ];
-            } else {
-                where.AND = [
-                    ...(where.AND || []),
-                    {
-                        OR: [
-                            { employeeId: null },
-                            { employee: { role: { not: 'ADMIN' } } }
-                        ]
-                    }
-                ];
-            }
+            where.AND = [...(where.AND || []), { OR: await this.managerScope(requester.employeeId) }];
         }
 
         const tasks = await prisma.task.findMany({
@@ -135,7 +157,9 @@ class TasksService {
                         role: true,
                         status: true
                     }
-                }
+                },
+                subtasks: { select: { isDone: true } },
+                _count: { select: { comments: true } }
             },
             orderBy: { createdAt: 'desc' }
         });
@@ -200,8 +224,13 @@ class TasksService {
 
             const actualHours = Math.round((actualSeconds / 3600) * 10) / 10;
 
+            const { subtasks = [], _count, ...rest } = task;
+
             return {
-                ...task,
+                ...rest,
+                subtaskCount: subtasks.length,
+                subtaskDone: subtasks.filter(s => s.isDone).length,
+                commentCount: _count?.comments || 0,
                 actualSeconds,
                 actualHours,
                 timeSpent,
@@ -226,7 +255,7 @@ class TasksService {
         // Check existing status to track transition if status changes
         const existingTask = await prisma.task.findUnique({ where: { id } });
 
-        const updateData = {};
+        const updateData = taskDetailFields(data);
         if (name) updateData.name = name;
         if (priority) updateData.priority = priority;
         if (dueDate) updateData.dueDate = new Date(dueDate);
@@ -245,6 +274,11 @@ class TasksService {
         if (status && existingTask && existingTask.status !== status) {
             const durationSeconds = Math.max(0, Math.round((Date.now() - new Date(existingTask.updatedAt).getTime()) / 1000));
             await this.recordStatusTransition(id, task.organizationId, existingTask.status, status, durationSeconds);
+        }
+
+        const reassigned = existingTask && employeeId !== undefined && existingTask.employeeId !== employeeId;
+        if (status === 'FINALIZED' || reassigned) {
+            await this.stopTimersForTask(id);
         }
 
         // Emit real-time event
@@ -269,6 +303,10 @@ class TasksService {
             await this.recordStatusTransition(id, task.organizationId, existingTask.status, status, durationSeconds);
         }
 
+        if (status === 'FINALIZED') {
+            await this.stopTimersForTask(id);
+        }
+
         // Emit real-time event
         const io = getIO();
         if (io && task) {
@@ -276,6 +314,47 @@ class TasksService {
         }
 
         return task;
+    }
+
+    /**
+     * Employees may only move their own task forward, up to Quality Assurance
+     */
+    async assertEmployeeStatusChange(id, employeeId, status) {
+        const order = ['BACKLOG', 'IN_OPERATIONS', 'QUALITY_ASSURANCE', 'FINALIZED'];
+        const deny = (message) => Object.assign(new Error(message), { statusCode: 403 });
+
+        const task = await prisma.task.findUnique({ where: { id }, select: { employeeId: true, status: true } });
+        if (!task) throw Object.assign(new Error('Task not found'), { statusCode: 404 });
+        if (!employeeId || task.employeeId !== employeeId) {
+            throw deny('You can only update your own tasks');
+        }
+        if (status === 'FINALIZED' || task.status === 'FINALIZED') {
+            throw deny('Only admins and managers can finalize or reopen a task');
+        }
+        if (order.indexOf(status) <= order.indexOf(task.status)) {
+            throw deny('You can only move a task forward');
+        }
+    }
+
+    /** Stop every running timer on a task */
+    async stopTimersForTask(taskId) {
+        const running = await prisma.taskTimeLog.findMany({
+            where: { taskId, isRunning: true },
+            select: { employeeId: true }
+        });
+        for (const { employeeId } of running) {
+            await this.stopActiveTimerForEmployee(employeeId);
+        }
+    }
+
+    /** Total time already recorded on a task, excluding any running timer */
+    async getTrackedSeconds(taskId) {
+        const [timer, activity, project] = await Promise.all([
+            prisma.taskTimeLog.aggregate({ where: { taskId, isRunning: false }, _sum: { duration: true } }),
+            prisma.activityLog.aggregate({ where: { taskId }, _sum: { duration: true } }),
+            prisma.projectTimeLog.aggregate({ where: { taskId }, _sum: { duration: true } })
+        ]);
+        return (timer._sum.duration || 0) + (activity._sum.duration || 0) + (project._sum.duration || 0);
     }
 
     formatDuration(seconds) {
@@ -372,8 +451,14 @@ class TasksService {
             throw err;
         }
 
+        if (task.status === 'FINALIZED') {
+            const err = new Error('Cannot track time on a finalized task');
+            err.statusCode = 400;
+            throw err;
+        }
+
         // 4. Guard: Employee assignment (for EMPLOYEE role)
-        if (userRole === 'EMPLOYEE' && task.employeeId && task.employeeId !== employeeId) {
+        if (userRole === 'EMPLOYEE' && task.employeeId !== employeeId) {
             const err = new Error('Cannot track time on a task assigned to another employee');
             err.statusCode = 403;
             throw err;
@@ -436,7 +521,12 @@ class TasksService {
             });
         }
 
-        return newTimer;
+        // Starting work moves a Backlog task forward
+        if (task.status === 'BACKLOG') {
+            await this.updateTaskStatus(taskId, 'IN_OPERATIONS');
+        }
+
+        return { ...newTimer, priorSeconds: await this.getTrackedSeconds(taskId) };
     }
 
     async stopTimer(taskId, employeeId, organizationId) {
@@ -549,9 +639,12 @@ class TasksService {
         const now = Date.now();
         const elapsedSeconds = Math.max(0, Math.floor((now - new Date(activeTimer.startTime).getTime()) / 1000));
 
+        const priorSeconds = await this.getTrackedSeconds(activeTimer.taskId);
+
         return {
             active: true,
             session: {
+                priorSeconds,
                 id: activeTimer.id,
                 taskId: activeTimer.taskId,
                 taskName: activeTimer.task.name,
@@ -697,31 +790,7 @@ class TasksService {
         }
 
         if (requester?.role === 'MANAGER') {
-            const manager = await prisma.employee.findUnique({
-                where: { id: requester.employeeId },
-                select: { teamId: true }
-            });
-            if (manager?.teamId) {
-                taskWhere.AND = [
-                    ...(taskWhere.AND || []),
-                    {
-                        OR: [
-                            { employeeId: null },
-                            { employee: { role: { not: 'ADMIN' }, teamId: manager.teamId } }
-                        ]
-                    }
-                ];
-            } else {
-                taskWhere.AND = [
-                    ...(taskWhere.AND || []),
-                    {
-                        OR: [
-                            { employeeId: null },
-                            { employee: { role: { not: 'ADMIN' } } }
-                        ]
-                    }
-                ];
-            }
+            taskWhere.AND = [...(taskWhere.AND || []), { OR: await this.managerScope(requester.employeeId) }];
         }
 
         const tasks = await prisma.task.findMany({

@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { access } = require('../../middlewares/access.middleware');
 const trackingController = require('./tracking.controller');
 const authMiddleware = require('../../middlewares/auth.middleware');
 const roleMiddleware = require('../../middlewares/role.middleware');
@@ -7,10 +8,10 @@ const roleMiddleware = require('../../middlewares/role.middleware');
 router.use(authMiddleware);
 
 // Agent uploads
-router.post('/upload', trackingController.upload);
+router.post('/upload', access(), trackingController.upload);
 
 // History
-router.get('/history/:employeeId', trackingController.getHistory);
+router.get('/history/:employeeId', access(), trackingController.getHistory);
 
 // Profiles CRUD
 router.get('/profiles', trackingController.getProfiles);

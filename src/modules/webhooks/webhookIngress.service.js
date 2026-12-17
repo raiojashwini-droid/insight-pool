@@ -85,6 +85,7 @@ class WebhookIngressEngine {
         const verification = this.verifySignature(p, req, secret);
         if (!verification.verified && secret) {
             this.recordLog({
+                organizationId,
                 id: eventId,
                 provider: p,
                 status: 'REJECTED',
@@ -118,6 +119,7 @@ class WebhookIngressEngine {
         }
 
         const logEntry = {
+            organizationId,
             id: eventId,
             provider: p,
             eventType,
@@ -150,11 +152,11 @@ class WebhookIngressEngine {
         }
     }
 
-    getLogs(provider = null) {
-        if (provider) {
-            return this.deliveryLogs.filter(l => l.provider.toLowerCase() === provider.toLowerCase());
-        }
-        return this.deliveryLogs;
+    getLogs(provider = null, organizationId = null) {
+        return this.deliveryLogs.filter(l =>
+            l.organizationId === organizationId &&
+            (!provider || l.provider.toLowerCase() === provider.toLowerCase())
+        );
     }
 }
 

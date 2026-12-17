@@ -78,7 +78,9 @@ const alertsController = {
                 severity,
                 ruleType,
                 limit,
-                offset
+                offset,
+                // Employees see only alerts about themselves
+                ...(['ADMIN', 'MANAGER'].includes(req.user.role) ? {} : { employeeId: req.user.employeeId || '' })
             });
             res.json(result);
         } catch (error) {

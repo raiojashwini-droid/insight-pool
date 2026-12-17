@@ -1043,4 +1043,7 @@ module.exports = {
   getAdminDashboard,
   getManagerDashboard,
   getEmployeeDashboard,
+  // Shared with the productivity/AI module so its numbers match the dashboard.
+  // It does no permission check: the caller must scope organization, employee and team.
+  calculateMetrics,
 };

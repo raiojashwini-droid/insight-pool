@@ -500,11 +500,12 @@ const alertsService = {
     },
 
     // ─── PERSISTENT ALERT HISTORY & MANAGEMENT ────────────────────────
-    getAlertHistory: async (organizationId, { severity, ruleType, limit = 50, offset = 0 } = {}) => {
+    getAlertHistory: async (organizationId, { severity, ruleType, limit = 50, offset = 0, employeeId } = {}) => {
         const where = {
             organizationId,
             ...(severity ? { severity } : {}),
-            ...(ruleType ? { ruleType } : {})
+            ...(ruleType ? { ruleType } : {}),
+            ...(employeeId !== undefined ? { employeeId } : {})
         };
 
         let [alerts, total] = await Promise.all([

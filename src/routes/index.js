@@ -29,6 +29,7 @@ const webhookIngressRoutes = require('../modules/webhooks/webhookIngress.routes'
 const processMiningRoutes = require('../modules/process-mining/processMining.routes');
 const complianceReadinessRoutes = require('../modules/compliance-readiness/complianceReadiness.routes');
 const integrationsRoutes = require('../modules/integrations/integrations.routes');
+const aiRoutes = require('../modules/ai/ai.routes');
 const { successResponse } = require('../utils/response');
 
 // Routes
@@ -61,6 +62,7 @@ router.use('/webhooks', webhookIngressRoutes);
 router.use('/process-mining', processMiningRoutes);
 router.use('/compliance-readiness', complianceReadinessRoutes);
 router.use('/integrations', integrationsRoutes);
+router.use('/ai', aiRoutes);
 
 router.get('/health', (req, res) => {
     return successResponse(res, null, 'Backend Running', 200);

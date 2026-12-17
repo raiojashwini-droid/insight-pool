@@ -5,7 +5,7 @@ const authMiddleware = require('../../middlewares/auth.middleware');
 const roleMiddleware = require('../../middlewares/role.middleware');
 
 router.use(authMiddleware);
-router.use(roleMiddleware(['ADMIN', 'MANAGER']));
+router.use(roleMiddleware(['ADMIN']));
 
 router.post('/', emailReportsController.createReport);
 router.get('/', emailReportsController.getReports);

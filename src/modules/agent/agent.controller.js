@@ -8,6 +8,8 @@ const { getIO, updateSessionStatus } = require('../../socket/server');
 const { getOrganizationId } = require('../../utils/orgId');
 
 const invitationService = require('../auth/invitation.service');
+const { signAgentToken } = require('../../utils/agentToken');
+const { signUploadUrls } = require('../../utils/signedUploads');
 const { sendIdleAlertEmail } = require('../../utils/email.service');
 
 const register = async (req, res) => {
@@ -56,28 +58,10 @@ const register = async (req, res) => {
         }
 
         if (!user) {
-            console.log(`User record not found for: ${email}. Checking for existing employee...`);
-
-            let existingEmployee = invitedEmployee || existingEmpCheck;
-
+            // A new account can only be set up with a valid invitation
+            const existingEmployee = invitedEmployee;
             if (!existingEmployee) {
-                console.log(`Creating new employee for: ${email}`);
-                let org = await prisma.organization.findUnique({ where: { id: 'default-org-id' } });
-                if (!org) {
-                    org = await prisma.organization.findFirst();
-                }
-                if (!org) throw new Error('No organization found in system. Please setup organization first.');
-
-                existingEmployee = await prisma.employee.create({
-                    data: {
-                        fullName: name || email.split('@')[0],
-                        email,
-                        organizationId: org.id,
-                        role: 'EMPLOYEE',
-                        status: 'ACTIVE',
-                        computerType: 'COMPANY',
-                    }
-                });
+                return errorResponse(res, 'No account found for this email. Ask your administrator for an invitation.', 401);
             }
 
             console.log(`Creating user record for employee: ${existingEmployee.fullName}`);
@@ -120,16 +104,7 @@ const register = async (req, res) => {
                     });
                 }
                 if (!existingEmployee) {
-                    const org = await prisma.organization.findFirst();
-                    existingEmployee = await prisma.employee.create({
-                        data: {
-                            fullName: name || email.split('@')[0],
-                            email,
-                            organizationId: org ? org.id : 1,
-                            role: 'EMPLOYEE',
-                            status: 'ACTIVE'
-                        }
-                    });
+                    return errorResponse(res, 'This account is not linked to an employee. Contact your administrator.', 403);
                 }
 
                 await prisma.user.update({
@@ -168,6 +143,13 @@ const register = async (req, res) => {
         });
 
         if (existingDeviceAgent && existingDeviceAgent.employeeId !== targetEmployeeId) {
+            const [previousOwner, newOwner] = await Promise.all([
+                prisma.employee.findUnique({ where: { id: existingDeviceAgent.employeeId }, select: { organizationId: true } }),
+                prisma.employee.findUnique({ where: { id: targetEmployeeId }, select: { organizationId: true } })
+            ]);
+            if (previousOwner && previousOwner.organizationId !== newOwner?.organizationId) {
+                return errorResponse(res, 'This device is already registered to another account.', 403);
+            }
             console.log(`Removing old agent record for device: ${effectiveDeviceId} (previously employee: ${existingDeviceAgent.employeeId})`);
             await prisma.agent.delete({ where: { deviceId: effectiveDeviceId } });
         }
@@ -179,8 +161,7 @@ const register = async (req, res) => {
 
         const agent = await agentService.registerAgent(targetEmployeeId, effectiveDeviceId, formattedSystemInfo);
 
-        // Simple token for agent security
-        const agentToken = Buffer.from(`${targetEmployeeId}:${effectiveDeviceId}:INSIGHTFUL`).toString('base64');
+        const agentToken = signAgentToken(targetEmployeeId, effectiveDeviceId);
 
         return successResponse(res, { agent, token: agentToken }, 'Agent registration received and approved');
     } catch (error) {
@@ -237,8 +218,6 @@ const heartbeat = async (req, res) => {
 const logActivity = async (req, res) => {
     try {
         const { employeeId, data, taskId } = req.body;
-        const authHeader = req.headers['x-agent-auth'] || req.headers['X-Agent-Auth'];
-
         if (!employeeId || !data) return errorResponse(res, 'Employee ID and Data are required', 400);
 
         // Validate and sanitize taskId safely (Requirement 2 & 4)
@@ -270,10 +249,7 @@ const logActivity = async (req, res) => {
 
         const organizationId = agent.employee.organizationId;
 
-        // Token verification
-        if (!authHeader) return errorResponse(res, 'Unauthorized', 401);
-        const decoded = Buffer.from(authHeader, 'base64').toString('ascii');
-        if (!decoded.includes(employeeId) || !decoded.includes('INSIGHTFUL')) {
+        if (req.user.role !== 'AGENT' || req.user.employeeId !== employeeId) {
             return errorResponse(res, 'Unauthorized', 401);
         }
 
@@ -286,7 +262,7 @@ const logActivity = async (req, res) => {
 
             // 1. Notify about new screenshot (with taskId & violation metadata)
             if (logResult?.screenshotSaved && logResult?.finalScreenshotUrl) {
-                io.to(room).emit('screenshot:new', {
+                io.to(room).emit('screenshot:new', signUploadUrls({
                     employeeId,
                     imageUrl: logResult.finalScreenshotUrl,
                     capturedAt: data.timestamp || new Date(),
@@ -295,7 +271,7 @@ const logActivity = async (req, res) => {
                     taskId: validatedTaskId,
                     violation: !!data.violation,
                     violationType: data.violationType || null
-                });
+                }));
             } else if (data.screenshotUrl) {
                 // Helps debug live mismatch: agent sent screenshot but DB/storage save failed.
                 console.warn(`[AgentController] Screenshot event skipped (not persisted) for employee ${employeeId}`);
@@ -431,7 +407,11 @@ const checkDevice = async (req, res) => {
             return errorResponse(res, 'Device not registered', 404);
         }
 
-        const agentToken = Buffer.from(`${agent.employeeId}:${agent.deviceId}:INSIGHTFUL`).toString('base64');
+        if (req.user.role !== 'AGENT' || req.user.employeeId !== agent.employeeId) {
+            return errorResponse(res, 'Sign in again to reconnect this device', 401);
+        }
+
+        const agentToken = signAgentToken(agent.employeeId, agent.deviceId);
 
         return successResponse(res, {
             employeeId: agent.employeeId,
@@ -522,8 +502,6 @@ const stopTracking = async (req, res) => {
 const handleIdleActivity = async (req, res) => {
     try {
         const { employeeId, taskId, status, idleDuration, timestamp, idleStartTime, source } = req.body;
-        const authHeader = req.headers['x-agent-auth'] || req.headers['X-Agent-Auth'] || req.headers.authorization;
-
         if (!employeeId || !status) {
             return errorResponse(res, 'Employee ID and Status are required', 400);
         }
@@ -532,40 +510,6 @@ const handleIdleActivity = async (req, res) => {
         const validatedTaskId = (typeof taskId === 'string' && taskId.trim().length > 0)
             ? taskId.trim()
             : null;
-
-        // Token verification (supports both Desktop Agent Base64 token and Web Browser JWT token)
-        if (authHeader) {
-            const raw = authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : authHeader;
-            let isAuthorized = false;
-
-            // 1. Check if Desktop Agent token
-            try {
-                const decoded = Buffer.from(raw, 'base64').toString('ascii');
-                if (decoded.includes('INSIGHTFUL') && decoded.includes(employeeId)) {
-                    isAuthorized = true;
-                }
-            } catch (e) { }
-
-            // 2. Check if valid JWT (Web browser session)
-            if (!isAuthorized) {
-                try {
-                    const { verifyToken } = require('../../utils/jwt');
-                    const jwtUser = verifyToken(raw);
-                    if (jwtUser) {
-                        isAuthorized = true;
-                    }
-                } catch (jwtErr) { }
-            }
-
-            // 3. Allow WEB_AGENT source
-            if (!isAuthorized && source === 'WEB_AGENT') {
-                isAuthorized = true;
-            }
-
-            if (!isAuthorized) {
-                return errorResponse(res, 'Unauthorized agent request', 401);
-            }
-        }
 
         // Find Employee with organization, team, and agent info
         const employee = await prisma.employee.findUnique({

@@ -18,6 +18,7 @@ model User {
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
   employee   Employee? @relation(fields: [employeeId], references: [id])
+  taskComments TaskComment[]
 
   @@map("users")
 }
@@ -73,6 +74,9 @@ model Organization {
   videoRecordings         VideoRecording[]
   workZones               WorkZone[]
   idleSessions            IdleSession[]
+  aiSetting               AiSetting?
+  aiUsageLogs             AiUsageLog[]
+  aiSummarySetting        AiSummarySetting?
 
   @@map("organizations")
 }
@@ -157,6 +161,8 @@ model Employee {
   tracking           Tracking[]
   user               User?
   videoRecordings    VideoRecording[]
+  managedProjects    Project[]           @relation("ProjectManager")
+  createdTasks       Task[]              @relation("TaskCreator")
 
   @@index([organizationId], map: "employees_organizationId_fkey")
   @@index([teamId], map: "employees_teamId_fkey")
@@ -178,8 +184,15 @@ model Project {
   organization       Organization         @relation(fields: [organizationId], references: [id])
   tasks              Task[]
   time_mapping_rules time_mapping_rules[]
+  clientName         String?
+  status             ProjectStatus        @default(ACTIVE)
+  startDate          DateTime?
+  dueDate            DateTime?
+  managerId          String?
+  manager            Employee?            @relation("ProjectManager", fields: [managerId], references: [id], onDelete: SetNull)
 
   @@index([organizationId], map: "projects_organizationId_fkey")
+  @@index([managerId], map: "projects_managerId_fkey")
   @@map("projects")
 }
 
@@ -235,10 +248,17 @@ model Task {
   organization       Organization         @relation(fields: [organizationId], references: [id])
   project            Project              @relation(fields: [projectId], references: [id])
   time_mapping_rules time_mapping_rules[]
+  description        String?              @db.Text
+  estimatedHours     Float?
+  createdById        String?
+  createdBy          Employee?            @relation("TaskCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  subtasks           TaskSubtask[]
+  comments           TaskComment[]
 
   @@index([employeeId], map: "tasks_employeeId_fkey")
   @@index([organizationId], map: "tasks_organizationId_fkey")
   @@index([projectId], map: "tasks_projectId_fkey")
+  @@index([createdById], map: "tasks_createdById_fkey")
   @@map("tasks")
 }
 
@@ -1025,4 +1045,83 @@ model IdleSession {
   @@index([employeeId, createdAt])
   @@index([organizationId, createdAt])
   @@map("idle_sessions")
+}
+
+enum ProjectStatus {
+  PLANNED
+  ACTIVE
+  ON_HOLD
+  COMPLETED
+}
+
+model TaskSubtask {
+  id        String   @id @default(uuid())
+  taskId    String
+  title     String
+  isDone    Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId])
+  @@map("task_subtasks")
+}
+
+model TaskComment {
+  id        String   @id @default(uuid())
+  taskId    String
+  authorId  String?
+  message   String   @db.Text
+  createdAt DateTime @default(now())
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  author    User?    @relation(fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([taskId])
+  @@index([authorId])
+  @@map("task_comments")
+}
+
+// AI assistant: one settings row per organization, controlled by ADMIN only.
+model AiSetting {
+  organizationId     String       @id
+  enabled            Boolean      @default(false)
+  dailyQuestionLimit Int          @default(50)
+  allowProductivity  Boolean      @default(true)
+  allowAttendance    Boolean      @default(true)
+  allowAppUsage      Boolean      @default(true)
+  allowProjectsTasks Boolean      @default(true)
+  allowPayroll       Boolean      @default(false)
+  allowLocation      Boolean      @default(false)
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@map("ai_settings")
+}
+
+model AiUsageLog {
+  id             String       @id @default(uuid())
+  organizationId String
+  employeeId     String
+  question       String       @db.Text
+  answer         String?      @db.LongText
+  status         String       @default("SUCCESS")
+  inputTokens    Int          @default(0)
+  outputTokens   Int          @default(0)
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+  @@map("ai_usage_logs")
+}
+
+// Automatic AI summaries. A separate table, so the chat keeps working without it.
+model AiSummarySetting {
+  organizationId String       @id
+  frequency      String       @default("OFF")
+  lastRunKey     String       @default("")
+  updatedAt      DateTime     @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@map("ai_summary_settings")
 }

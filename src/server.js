@@ -7,6 +7,7 @@ const { startAppUsageSimulator } = require('./services/appUsageSimulator');
 const { initSocketServer } = require('./socket/server');
 const cleanupService = require('./modules/screenshots/cleanup.service');
 const reportScheduler = require('./modules/email-reports/reportScheduler');
+const aiSummary = require('./modules/ai/ai.summary');
 const { processAllStaleSessions } = require('./utils/attendanceSession');
 
 const server = app.listen(PORT, () => {
@@ -17,6 +18,9 @@ const server = app.listen(PORT, () => {
 
     // Start Automated PDF Email Reports Scheduler (Developer 4)
     reportScheduler.init();
+
+    // Daily / weekly AI summaries (does nothing until an admin turns them on)
+    aiSummary.init();
 
     // Auto clock-out when agent silent for 10+ minutes
     setInterval(() => {

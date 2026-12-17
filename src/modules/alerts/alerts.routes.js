@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { access } = require('../../middlewares/access.middleware');
 const alertsController = require('./alerts.controller');
 const authMiddleware = require('../../middlewares/auth.middleware');
 const roleMiddleware = require('../../middlewares/role.middleware');
@@ -15,10 +16,10 @@ router.patch('/dismiss-all', roleMiddleware(['ADMIN', 'MANAGER']), alertsControl
 router.patch('/:id/dismiss', roleMiddleware(['ADMIN', 'MANAGER']), alertsController.dismissAlert);
 
 // Rules
-router.get('/rules', alertsController.getAlertRules);
+router.get('/rules', roleMiddleware(['ADMIN', 'MANAGER']), alertsController.getAlertRules);
 router.post('/rules', roleMiddleware(['ADMIN', 'MANAGER']), alertsController.createAlertRule);
-router.put('/rules/:id', roleMiddleware(['ADMIN', 'MANAGER']), alertsController.updateAlertRule);
-router.delete('/rules/:id', roleMiddleware(['ADMIN', 'MANAGER']), alertsController.deleteAlertRule);
+router.put('/rules/:id', roleMiddleware(['ADMIN', 'MANAGER']), access({ id: 'alertRule' }), alertsController.updateAlertRule);
+router.delete('/rules/:id', roleMiddleware(['ADMIN', 'MANAGER']), access({ id: 'alertRule' }), alertsController.deleteAlertRule);
 
 // Settings
 router.get('/settings', roleMiddleware(['ADMIN', 'MANAGER']), alertsController.getSettings);
