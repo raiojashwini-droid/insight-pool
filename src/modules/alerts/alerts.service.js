@@ -1,6 +1,7 @@
 const prisma = require('../../config/db');
 const { emitToManagers } = require('../../socket/server');
 const { resolveAppActivityForOrg } = require('../../utils/resolveAppActivityForOrg');
+const { tzOffsetMinutes } = require('../../utils/orgTime');
 
 // L1 In-memory cache for fast hot-path deduplication
 const idleAlertSessions = new Map();
@@ -106,65 +107,65 @@ const alertsService = {
         const now = clockInTime ? new Date(clockInTime) : new Date();
 
         try {
-            const startOfDay = new Date(now);
-            startOfDay.setHours(0, 0, 0, 0);
-            const endOfDay = new Date(now);
-            endOfDay.setHours(23, 59, 59, 999);
-
-            const shiftDayEnd = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() + 1, 23, 59, 59, 999));
-
-            // 1. Check for valid applicable standing shift for this employee
-            const shift = await prisma.shift.findFirst({
-                where: {
-                    employeeId,
-                    date: { lte: shiftDayEnd }
-                },
-                orderBy: [{ date: 'desc' }, { updatedAt: 'desc' }]
-            }) || await prisma.shift.findFirst({
-                where: { employeeId },
-                orderBy: [{ date: 'desc' }, { updatedAt: 'desc' }]
-            });
-
-            // Strict rule: Do NOT generate alerts for employees without a valid applicable shift
-            if (!shift || !shift.startTime) {
-                return null;
-            }
-
-            // 2. Check organization config & working days
+            // 1. Check organization config & compute clock-in date in org timezone
             const org = await prisma.organization.findUnique({
                 where: { id: organizationId },
                 select: { workDays: true, timeZone: true, legalName: true }
             });
 
+            const offsetMin = tzOffsetMinutes(org?.timeZone, now);
+            const orgLocal = new Date(now.getTime() + offsetMin * 60000);
+            const y = orgLocal.getUTCFullYear();
+            const m = orgLocal.getUTCMonth();
+            const d = orgLocal.getUTCDate();
+
+            const clockInDateUtc = new Date(Date.UTC(y, m, d, 0, 0, 0, 0));
+            const startOfDay = new Date(Date.UTC(y, m, d, 0, 0, 0, 0) - offsetMin * 60000);
+            const endOfDay = new Date(startOfDay.getTime() + 86400000 - 1);
+
+            // 2. Check for shift scheduled specifically on the clock-in date (no fallback to old shifts)
+            const shift = await prisma.shift.findFirst({
+                where: {
+                    employeeId,
+                    date: clockInDateUtc
+                },
+                orderBy: [{ updatedAt: 'desc' }]
+            });
+
+            // Strict rule: Do NOT generate alerts for employees without a shift on that date
+            if (!shift || !shift.startTime) {
+                return null;
+            }
+
             if (org?.workDays) {
                 const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-                const currentDayName = days[now.getDay()];
-                const activeDays = org.workDays.split(',').map(d => d.trim().toLowerCase());
+                const currentDayName = days[orgLocal.getUTCDay()];
+                const activeDays = org.workDays.split(',').map(day => day.trim().toLowerCase());
                 if (!activeDays.includes(currentDayName.toLowerCase())) {
                     return null; // Non-working day
                 }
             }
 
-            // 3. Check approved time off / holidays
+            // 3. Check approved time off
             const onLeave = await prisma.timeOff.findFirst({
                 where: {
                     employeeId,
-                    startDate: { lte: endOfDay },
-                    endDate: { gte: startOfDay }
+                    status: 'APPROVED',
+                    startDate: { lte: clockInDateUtc },
+                    endDate: { gte: clockInDateUtc }
                 }
             });
             if (onLeave) {
                 return null; // Employee is on approved leave
             }
 
-            // 4. Calculate late difference
+            // 4. Calculate late difference in org timezone
             const [sHour, sMin] = shift.startTime.split(':').map(Number);
-            const shiftStartTime = new Date(now);
-            shiftStartTime.setHours(sHour, sMin, 0, 0);
+            const shiftStartTimeMs = Date.UTC(y, m, d, sHour, sMin, 0, 0) - offsetMin * 60000;
 
             const settings = await prisma.alertSettings.findUnique({ where: { organizationId } });
             const thresholdMinutes = settings?.headcountLateThreshold ?? 15;
-            const diffMinutes = Math.floor((now.getTime() - shiftStartTime.getTime()) / (60 * 1000));
+            const diffMinutes = Math.floor((now.getTime() - shiftStartTimeMs) / (60 * 1000));
 
             if (diffMinutes < thresholdMinutes) {
                 return null; // On-time or within tolerance

@@ -33,6 +33,8 @@ model Organization {
   industry                String?
   organizationSize        String?
   timeZone                String                   @default("UTC")
+  // Currency of every stored amount (rates, budgets, pay, invoices). Changed only by an admin, with a one-time conversion.
+  currency                String                   @default("INR")
   workStartTime           String                   @default("09:00")
   workEndTime             String                   @default("18:00")
   workDays                String                   @default("Monday,Tuesday,Wednesday,Thursday,Friday")
@@ -77,6 +79,16 @@ model Organization {
   aiSetting               AiSetting?
   aiUsageLogs             AiUsageLog[]
   aiSummarySetting        AiSummarySetting?
+  currencyChanges         CurrencyChange[]
+  holidays                Holiday[]
+  payrollSetting          PayrollSetting?
+  salaryStructures        SalaryStructure[]
+  payslips                Payslip[]
+  attendanceLocks         AttendanceLock[]
+  attendanceSnapshots     AttendanceSnapshot[]
+  shiftTemplates          ShiftTemplate[]
+  leaveQuotas             LeaveQuota[]
+  attendanceCorrections   AttendanceCorrection[]
 
   @@map("organizations")
 }
@@ -116,12 +128,16 @@ model Employee {
   fullName           String
   email              String              @unique
   role               Role                @default(EMPLOYEE)
+  speciality         String?
+  gender             Gender?
   location           String?             @default("Remote")
   latitude           Float?
   longitude          Float?
   computerType       ComputerType        @default(COMPANY)
   status             EmployeeStatus      @default(ACTIVE)
   hourlyRate         Float               @default(0)
+
+  dailyRate          Float               @default(0)
   avatar             String?             @db.Text
   teamId             String?
   organizationId     String
@@ -157,6 +173,11 @@ model Employee {
   taskTimeLogs       TaskTimeLog[]
   tasks              Task[]
   timeOffs           TimeOff[]
+  leaveQuotas        LeaveQuota[]
+  attendanceCorrections AttendanceCorrection[]
+  salaryStructures   SalaryStructure[]
+  payslips           Payslip[]
+  attendanceSnapshots AttendanceSnapshot[]
   timesheets         Timesheet[]
   tracking           Tracking[]
   user               User?
@@ -190,6 +211,7 @@ model Project {
   dueDate            DateTime?
   managerId          String?
   manager            Employee?            @relation("ProjectManager", fields: [managerId], references: [id], onDelete: SetNull)
+  assignedTo         String?              @db.Text
 
   @@index([organizationId], map: "projects_organizationId_fkey")
   @@index([managerId], map: "projects_managerId_fkey")
@@ -220,10 +242,14 @@ model ProjectTimeLog {
   startTime   DateTime?
   taskId      String?
   windowTitle String?   @db.Text
+  // The invoice that already bills this time (empty = not billed yet)
+  invoiceId   String?
+  invoice     Invoice?  @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
   tasks       Task?     @relation(fields: [taskId], references: [id])
   employee    Employee  @relation(fields: [employeeId], references: [id], map: "ptl_employee_id_fkey")
   project     Project   @relation(fields: [projectId], references: [id], map: "ptl_project_id_fkey")
 
+  @@index([invoiceId], map: "project_time_logs_invoiceId_fkey")
   @@index([taskId], map: "project_time_logs_taskId_fkey")
   @@index([employeeId], map: "ptl_employee_id_fkey")
   @@index([projectId], map: "ptl_project_id_fkey")
@@ -282,6 +308,8 @@ model Attendance {
   clockOutLocationAccuracy Float?
   clockOutLocationAt      DateTime?
   clockOutLocationStatus  String?
+  // Set by an approved correction: FULL, HALF or ABSENT. Empty = the hours decide.
+  statusOverride         String?
   employeeId             String
   organizationId         String
   createdAt              DateTime     @default(now())
@@ -331,6 +359,42 @@ model Shift {
   @@map("shifts")
 }
 
+// Days of one leave type an employee gets per year (Jan - Dec).
+// employeeId null = company default for everyone; a value = that employee's own quota.
+model LeaveQuota {
+  id             String       @id @default(uuid())
+  organizationId String
+  employeeId     String?
+  leaveType      String
+  daysPerYear    Float
+  carryForward   Boolean      @default(true)
+  startYear      Int
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employee       Employee?    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([employeeId])
+  @@map("leave_quotas")
+}
+
+model ShiftTemplate {
+  id             String       @id @default(uuid())
+  organizationId String
+  name           String
+  startTime      String
+  endTime        String
+  color          String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, name])
+  @@index([organizationId])
+  @@map("shift_templates")
+}
+
 model TimeOff {
   id             String       @id @default(uuid())
   startDate      DateTime     @db.Date
@@ -340,6 +404,16 @@ model TimeOff {
   timezone       String?
   note           String?      @db.Text
   singleDay      Boolean      @default(false)
+  // Paid or unpaid leave (old rows stay paid); a half day is one day only, AM or PM
+  isPaid         Boolean      @default(true)
+  halfDay        Boolean      @default(false)
+  halfDayPeriod  String?
+  // Leave approval: PENDING until reviewed; old and admin-added rows are APPROVED
+  status         String       @default("APPROVED")
+  reviewedById   String?
+  reviewedByName String?
+  reviewedAt     DateTime?
+  reviewNote     String?      @db.Text
   employeeId     String
   organizationId String
   createdAt      DateTime     @default(now())
@@ -350,6 +424,133 @@ model TimeOff {
   @@index([employeeId], map: "time_offs_employeeId_fkey")
   @@index([organizationId], map: "time_offs_organizationId_fkey")
   @@map("time_offs")
+}
+
+// Statutory rules of the organization (PF, ESIC). One row per organization, set by the admin.
+// Rates are percent. The wage ceiling and the ESIC gross limit are money in the organization currency.
+model PayrollSetting {
+  id               String       @id @default(uuid())
+  organizationId   String       @unique
+  pfEmployeeRate   Float        @default(12)
+  pfEmployerRate   Float        @default(12)
+  pfWageCeiling    Float        @default(15000)
+  pfCeilingOn      Boolean      @default(true)
+  esicEmployeeRate Float        @default(0.75)
+  esicEmployerRate Float        @default(3.25)
+  esicGrossLimit   Float        @default(21000)
+  updatedById      String?
+  updatedByName    String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@map("payroll_settings")
+}
+
+// A monthly salary structure of one person, valid from a date. A change is a new row, so the history stays.
+// All amounts are per month in the organization currency. customEarnings and customDeductions are JSON lists of { name, amount }.
+model SalaryStructure {
+  id               String       @id @default(uuid())
+  organizationId   String
+  employeeId       String
+  effectiveFrom    DateTime     @db.Date
+  basic            Float        @default(0)
+  hra              Float        @default(0)
+  conveyance       Float        @default(0)
+  medical          Float        @default(0)
+  specialAllowance Float        @default(0)
+  customEarnings   String?      @db.Text
+  pfAuto           Boolean      @default(true)
+  pfEmployee       Float        @default(0)
+  esicAuto         Boolean      @default(true)
+  esicEmployee     Float        @default(0)
+  professionalTax  Float        @default(0)
+  tds              Float        @default(0)
+  customDeductions String?      @db.Text
+  createdById      String?
+  createdByName    String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+  employee         Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, effectiveFrom])
+  @@index([organizationId, employeeId])
+  @@map("salary_structures")
+}
+
+// A payslip saved for a month. It is a snapshot: later changes to the salary do not change it.
+// A finished month of attendance, frozen by the admin
+model AttendanceLock {
+  id             String       @id @default(uuid())
+  organizationId String
+  month          String
+  meta           String       @db.Text
+  lockedById     String?
+  lockedByName   String?
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, month])
+  @@map("attendance_locks")
+}
+
+// One person's days and totals of a locked month
+model AttendanceSnapshot {
+  id             String       @id @default(uuid())
+  organizationId String
+  month          String
+  employeeId     String
+  data           String       @db.LongText
+  createdAt      DateTime     @default(now())
+  employee       Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, month, employeeId])
+  @@index([organizationId, month])
+  @@map("attendance_snapshots")
+}
+
+model Payslip {
+  id                String       @id @default(uuid())
+  organizationId    String
+  employeeId        String
+  period            String
+  currency          String       @default("INR")
+  payableDays       Float        @default(0)
+  workingDays       Int          @default(0)
+  grossEarned       Float        @default(0)
+  totalDeductions   Float        @default(0)
+  netPay            Float        @default(0)
+  details           String       @db.Text
+  status            String       @default("FINALIZED")
+  finalizedById     String?
+  finalizedByName   String?
+  createdAt         DateTime     @default(now())
+  employee          Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, employeeId, period])
+  @@index([organizationId, period])
+  @@map("payslips")
+}
+
+// A company holiday: a non-working day, paid or unpaid. Working days of the week stay in Organization.workDays.
+model Holiday {
+  id             String       @id @default(uuid())
+  organizationId String
+  date           DateTime     @db.Date
+  name           String
+  isPaid         Boolean      @default(true)
+  createdById    String?
+  createdByName  String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, date])
+  @@index([organizationId, date])
+  @@map("holidays")
 }
 
 model ActivityLog {
@@ -532,7 +733,7 @@ model Invoice {
   clientName     String
   clientEmail    String?
   amount         Float
-  currency       String        @default("USD")
+  currency       String        @default("INR")
   issueDate      DateTime      @default(now())
   dueDate        DateTime
   status         InvoiceStatus @default(DRAFT)
@@ -541,9 +742,38 @@ model Invoice {
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
   organization   Organization  @relation(fields: [organizationId], references: [id])
+  // Made from approved project time: amount stays the grand total, the rest explains how it was reached
+  projectId      String?
+  periodStart    DateTime?     @db.Date
+  periodEnd      DateTime?     @db.Date
+  subtotal       Float         @default(0)
+  taxPercent     Float         @default(0)
+  taxAmount      Float         @default(0)
+  discount       Float         @default(0)
+  sentAt         DateTime?
+  paidAt         DateTime?
+  paymentMethod  String?
+  paymentRef     String?
+  items          InvoiceItem[]
+  timeLogs       ProjectTimeLog[]
 
   @@index([organizationId], map: "invoices_organizationId_fkey")
   @@map("invoices")
+}
+
+model InvoiceItem {
+  id          String   @id @default(uuid())
+  invoiceId   String
+  employeeId  String?
+  description String
+  hours       Float    @default(0)
+  rate        Float    @default(0)
+  amount      Float    @default(0)
+  createdAt   DateTime @default(now())
+  invoice     Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([invoiceId], map: "invoice_items_invoiceId_fkey")
+  @@map("invoice_items")
 }
 
 model LiveActivity {
@@ -950,10 +1180,43 @@ model time_mapping_rules {
   @@index([taskId], map: "time_mapping_rules_taskId_fkey")
 }
 
+// A request (or an admin edit) to correct the clock in / clock out of one day. The attendance changes only when it is approved.
+model AttendanceCorrection {
+  id               String   @id @default(uuid())
+  organizationId   String
+  employeeId       String
+  date             DateTime @db.Date
+  clockIn          DateTime
+  clockOut         DateTime
+  dayStatus        String?
+  reason           String   @db.Text
+  status           String   @default("PENDING")
+  source           String   @default("REQUEST")
+  beforeSnapshot   String?  @db.Text
+  reviewedById     String?
+  reviewedByName   String?
+  reviewedAt       DateTime?
+  reviewNote       String?  @db.Text
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employee         Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status])
+  @@index([employeeId, date])
+  @@map("attendance_corrections")
+}
+
 enum Role {
   ADMIN
   MANAGER
   EMPLOYEE
+}
+
+enum Gender {
+  FEMALE
+  MALE
+  OTHER
 }
 
 enum ActivityType {
@@ -1124,4 +1387,21 @@ model AiSummarySetting {
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@map("ai_summary_settings")
+}
+
+// Every currency switch: who, when, the rate used and how many records were converted
+model CurrencyChange {
+  id             String       @id @default(uuid())
+  organizationId String
+  fromCurrency   String
+  toCurrency     String
+  rate           Float
+  changedById    String?
+  changedByName  String?
+  details        String?      @db.Text
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+  @@map("currency_changes")
 }

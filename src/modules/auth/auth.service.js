@@ -318,8 +318,26 @@ const getMe = async (userId) => {
 /**
  * Update user/employee profile
  */
+// A profile photo is a small picture (saved as a data URL, the screen shrinks it first) or an http(s) link.
+// null or '' removes it.
+const AVATAR_DATA_URL = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+const cleanAvatar = (avatar) => {
+    if (avatar === undefined) return undefined;
+    if (avatar === null || avatar === '') return null;
+    const bad = (message) => Object.assign(new Error(message), { statusCode: 400 });
+    if (typeof avatar !== 'string') throw bad('Invalid profile photo');
+    if (avatar.startsWith('data:')) {
+        if (avatar.length > 60000) throw bad('Profile photo is too large. Please choose a smaller picture.');
+        if (!AVATAR_DATA_URL.test(avatar)) throw bad('Profile photo must be a PNG, JPG or WebP picture');
+        return avatar;
+    }
+    if (/^https?:\/\//i.test(avatar) && avatar.length <= 1000) return avatar;
+    throw bad('Invalid profile photo');
+};
+
 const updateProfile = async (userId, data) => {
-    const { name, email, avatar } = data;
+    const { name, email } = data;
+    const avatar = cleanAvatar(data.avatar);
 
     return await prisma.$transaction(async (tx) => {
         const user = await tx.user.findUnique({
@@ -335,7 +353,7 @@ const updateProfile = async (userId, data) => {
             data: { 
                 email: email || user.email,
                 name: name || user.name,
-                avatar: avatar || user.avatar
+                avatar: avatar === undefined ? user.avatar : avatar
             }
         });
 
@@ -346,12 +364,14 @@ const updateProfile = async (userId, data) => {
                 data: {
                     fullName: name || user.employee.fullName,
                     email: email || user.email,
-                    avatar: avatar || user.employee.avatar
+                    avatar: avatar === undefined ? user.employee.avatar : avatar
                 }
             });
         }
 
-        return updatedUser;
+        // The password hash never goes back to the screen
+        const { password, ...safeUser } = updatedUser;
+        return safeUser;
     });
 };
 

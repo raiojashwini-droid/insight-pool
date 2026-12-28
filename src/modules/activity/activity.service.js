@@ -1,5 +1,7 @@
 const prisma = require('../../config/db');
 const { resolveEmployeePresence } = require('../../utils/presenceStatus');
+const { formatMoney } = require('../../utils/money');
+const { getOrgCurrency } = require('../../utils/orgCurrency');
 
 const activityService = {
     createActivityLog: async (data) => {
@@ -505,6 +507,7 @@ const activityService = {
     },
 
     getTimelineReport: async (organizationId, dateStr = null, employeeId = null, teamId = null, requester = null) => {
+        const currency = await getOrgCurrency(organizationId);
         const targetDate = dateStr ? new Date(dateStr) : new Date();
         const startOfDay = new Date(targetDate);
         startOfDay.setHours(0, 0, 0, 0);
@@ -933,11 +936,11 @@ const activityService = {
             const mins = Math.floor((projSecs % 3600) / 60);
             const hoursFormatted = `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')} h`;
 
-            // Billable rate: project billableRate or fallback to 25
-            const rate = p.billableRate > 0 ? p.billableRate : 25;
-            const costVal = hours * rate;
+            // Project bill rate is per day (8 tracked hours = 1 day). No rate set = no cost.
+            const rate = p.billableRate > 0 ? p.billableRate : 0;
+            const costVal = (hours / 8) * rate;
             totalOrgCost += costVal;
-            const costFormatted = `$${costVal.toFixed(2)}`;
+            const costFormatted = formatMoney(costVal, currency);
 
             return {
                 id: p.id,
@@ -950,7 +953,7 @@ const activityService = {
             };
         });
 
-        const totalBillableCost = `$${totalOrgCost.toFixed(2)}`;
+        const totalBillableCost = formatMoney(totalOrgCost, currency);
 
         const projectsSummary = {
             totalBillableCost,

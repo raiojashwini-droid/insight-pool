@@ -314,10 +314,20 @@ const analyticsService = {
         const { start, end } = resolveBounds(startDate, endDate);
         const nowMs = Date.now();
 
+        const toIdFilter = (val) => {
+            if (!val) return null;
+            if (typeof val === 'object') return val;
+            const parts = String(val).split(',').map((s) => s.trim()).filter(Boolean);
+            if (parts.length === 0) return null;
+            return parts.length === 1 ? parts[0] : { in: parts };
+        };
+
         // Build scoped employee query (excluding ADMIN from workforce analytics unless specifically targeted)
         const empWhere = { organizationId, role: { not: 'ADMIN' } };
-        if (employeeId) empWhere.id = employeeId;
-        if (teamId) empWhere.teamId = teamId;
+        const parsedEmployeeId = toIdFilter(employeeId);
+        const parsedTeamId = toIdFilter(teamId);
+        if (parsedEmployeeId) empWhere.id = parsedEmployeeId;
+        if (parsedTeamId) empWhere.teamId = parsedTeamId;
         if (role && role.toUpperCase() !== 'ADMIN') empWhere.role = role.toUpperCase();
 
         const scopedEmployees = await prisma.employee.findMany({

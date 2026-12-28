@@ -25,6 +25,17 @@ function formatToHM(seconds) {
   return `${hrs.toString().padStart(2, "0")}h ${mins.toString().padStart(2, "0")}m ${secs.toString().padStart(2, "0")}s`;
 }
 
+const toIdFilter = (val) => {
+  if (!val) return null;
+  if (typeof val === "object") return val;
+  const parts = String(val)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+  return parts.length === 1 ? parts[0] : { in: parts };
+};
+
 // Calculate summary metrics
 async function calculateMetrics(
   organizationId,
@@ -733,6 +744,8 @@ const getAdminDashboard = async (
   teamId = null,
   role = null,
 ) => {
+  employeeId = toIdFilter(employeeId);
+  teamId = toIdFilter(teamId);
   const [employees, teams, totalAttendance] = await Promise.all([
     prisma.employee.findMany({
       where: { organizationId },
@@ -846,6 +859,8 @@ const getManagerDashboard = async (
   employeeId = null,
   role = null,
 ) => {
+  employeeId = toIdFilter(employeeId);
+  teamId = toIdFilter(teamId);
   const employeeWhere = { organizationId };
   if (teamId) {
     employeeWhere.teamId = teamId;

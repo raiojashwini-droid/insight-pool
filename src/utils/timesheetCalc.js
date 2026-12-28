@@ -99,7 +99,7 @@ function subtractIntervals(workIntervals, breakIntervals) {
  * - Cross-midnight attendance & overnight shifts
  * - Deduplication of overlapping attendance & manual time
  */
-function buildDailyBreakdown(attendanceRecords = [], manualRecords = [], breakRecordsOrWeekStart = [], weekStartArg = '', nowMs = Date.now()) {
+function buildDailyBreakdown(attendanceRecords = [], manualRecords = [], breakRecordsOrWeekStart = [], weekStartArg = '', nowMs = Date.now(), offsetMinutes = 0) {
     let breakRecords = [];
     let weekStart = '';
 
@@ -112,6 +112,9 @@ function buildDailyBreakdown(attendanceRecords = [], manualRecords = [], breakRe
     }
 
     const dates = weekDates(weekStart);
+    // A day runs from midnight to midnight in the org time zone (offset 0 = plain UTC days)
+    const offsetMs = (Number(offsetMinutes) || 0) * 60000;
+    const dayStartMs = (d) => new Date(d + 'T00:00:00Z').getTime() - offsetMs;
     const byDay = Object.fromEntries(dates.map(d => [d, {
         rawWorkIntervals: [],
         rawBreakIntervals: [],
@@ -127,8 +130,8 @@ function buildDailyBreakdown(attendanceRecords = [], manualRecords = [], breakRe
 
         // Clip across week calendar days
         dates.forEach(d => {
-            const dayStart = new Date(d + 'T00:00:00Z').getTime();
-            const dayEnd = new Date(d + 'T23:59:59.999Z').getTime() + 1; // 24:00:00.000
+            const dayStart = dayStartMs(d);
+            const dayEnd = dayStart + 86400000; // next midnight in the org time zone
 
             const ws = Math.max(sMs, dayStart);
             const we = Math.min(eMs, dayEnd);
@@ -159,8 +162,8 @@ function buildDailyBreakdown(attendanceRecords = [], manualRecords = [], breakRe
         const isBreak = String(man.type || '').trim().toUpperCase() === 'BREAK';
 
         dates.forEach(d => {
-            const dayStart = new Date(d + 'T00:00:00Z').getTime();
-            const dayEnd = new Date(d + 'T23:59:59.999Z').getTime() + 1;
+            const dayStart = dayStartMs(d);
+            const dayEnd = dayStart + 86400000;
 
             const ws = Math.max(sMs, dayStart);
             const we = Math.min(eMs, dayEnd);
@@ -192,8 +195,8 @@ function buildDailyBreakdown(attendanceRecords = [], manualRecords = [], breakRe
         if (isNaN(sMs) || isNaN(eMs) || eMs <= sMs) return;
 
         dates.forEach(d => {
-            const dayStart = new Date(d + 'T00:00:00Z').getTime();
-            const dayEnd = new Date(d + 'T23:59:59.999Z').getTime() + 1;
+            const dayStart = dayStartMs(d);
+            const dayEnd = dayStart + 86400000;
 
             const bs = Math.max(sMs, dayStart);
             const be = Math.min(eMs, dayEnd);
@@ -202,6 +205,16 @@ function buildDailyBreakdown(attendanceRecords = [], manualRecords = [], breakRe
                 byDay[d].rawBreakIntervals.push([bs, be]);
             }
         });
+    });
+
+    // An approved correction can fix the status of a day (FULL, HALF or ABSENT)
+    const overrides = {};
+    attendanceRecords.forEach(att => {
+        if (!att.statusOverride) return;
+        const key = att.date
+            ? new Date(att.date).toISOString().slice(0, 10)
+            : new Date(new Date(att.clockIn).getTime() + offsetMs).toISOString().slice(0, 10);
+        overrides[key] = att.statusOverride;
     });
 
     // 4. Interval Merging & Break Subtraction for each Day
@@ -223,6 +236,7 @@ function buildDailyBreakdown(attendanceRecords = [], manualRecords = [], breakRe
             minutes: netMinutes,
             grossMinutes,
             breakMinutes,
+            ...(overrides[d] ? { override: overrides[d] } : {}),
             sessions: byDay[d].sessions
         };
     });

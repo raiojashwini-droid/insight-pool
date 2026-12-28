@@ -8,7 +8,7 @@ const getPayrollSummary = async (req, res) => {
         const organizationId = await getOrganizationId(req);
         
         const params = { userId, teamId, startDate, endDate };
-        const summary = await payrollService.getPayrollSummary(organizationId, params);
+        const summary = await payrollService.getPayrollSummary(organizationId, params, req.user);
         return successResponse(res, summary, 'Payroll summary retrieved successfully');
     } catch (error) {
         console.error('Error fetching payroll summary:', error);
@@ -25,7 +25,7 @@ const getPayrollRecords = async (req, res) => {
         const end = endDate ? new Date(endDate) : new Date();
 
         const params = { userId, teamId };
-        const records = await payrollService.getPayrollRecords(organizationId, start, end, params);
+        const records = await payrollService.getPayrollRecords(organizationId, start, end, params, req.user);
         return successResponse(res, records, 'Payroll records retrieved successfully');
     } catch (error) {
         console.error('Error fetching payroll records:', error);
@@ -42,7 +42,7 @@ const emailPayslip = async (req, res) => {
             return errorResponse(res, 'employeeId is required', 400);
         }
 
-        const result = await payrollService.emailPayslip(organizationId, req.body);
+        const result = await payrollService.emailPayslip(organizationId, req.body, req.user);
         return successResponse(res, result, result.sent ? 'Payslip email sent successfully' : 'Payslip notification processed');
     } catch (error) {
         console.error('Error sending payslip email:', error);

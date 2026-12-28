@@ -66,6 +66,15 @@ class ProjectsService {
         const details = await projectDetails(data, organizationId);
 
         return await prisma.$transaction(async (tx) => {
+            let assignedNames = [];
+            if (employeeIds && employeeIds.length > 0) {
+                const emps = await tx.employee.findMany({
+                    where: { id: { in: employeeIds } },
+                    select: { fullName: true }
+                });
+                assignedNames = emps.map(e => e.fullName).filter(Boolean);
+            }
+
             const project = await tx.project.create({
                 include: { manager: { select: { fullName: true } } },
                 data: {
@@ -74,6 +83,7 @@ class ProjectsService {
                     billableRate: parseFloat(billRate) || 0,
                     budget: parseFloat(data.budget) || 0,
                     organizationId,
+                    assignedTo: assignedNames.length > 0 ? assignedNames.join(', ') : null,
                     ...details,
                 },
             });
@@ -91,6 +101,9 @@ class ProjectsService {
                 id: project.id,
                 projectName: project.name,
                 assignees: employeeIds?.length || 0,
+                assignedEmployeeIds: employeeIds || [],
+                assignedEmployees: assignedNames,
+                assignedTo: project.assignedTo,
                 tasks: 0,
                 totalTime: '00:00',
                 clockedTime: '00:00',
@@ -184,7 +197,6 @@ class ProjectsService {
                 .reduce((acc, log) => acc + (log.duration || 0), 0);
 
             const totalHours = totalSeconds / 3600;
-            const billableCost = totalHours * (project.billableRate || 0);
 
             // Combine both project assignments and task assignees
             const allAssigneeIds = new Set([
@@ -211,6 +223,7 @@ class ProjectsService {
                 assignees: allAssigneeIds.size || (project.assignments.length > 0 ? project.assignments.length : 1),
                 assignedEmployeeIds: Array.from(allAssigneeIds),
                 assignedEmployees: uniqueAssigneeNames,
+                assignedTo: project.assignedTo || (uniqueAssigneeNames.length > 0 ? uniqueAssigneeNames.join(', ') : null),
                 leadStakeholder: uniqueAssigneeNames[0] || 'Unassigned',
                 tasks: totalTasks,
                 completedTasks,
@@ -313,6 +326,7 @@ class ProjectsService {
                     where: { projectId: id },
                 });
 
+                let assignedNames = [];
                 if (employeeIds.length > 0) {
                     await tx.projectAssignment.createMany({
                         data: employeeIds.map(employeeId => ({
@@ -320,7 +334,17 @@ class ProjectsService {
                             employeeId,
                         })),
                     });
+                    const emps = await tx.employee.findMany({
+                        where: { id: { in: employeeIds } },
+                        select: { fullName: true }
+                    });
+                    assignedNames = emps.map(e => e.fullName).filter(Boolean);
                 }
+
+                await tx.project.update({
+                    where: { id },
+                    data: { assignedTo: assignedNames.length > 0 ? assignedNames.join(', ') : null }
+                });
             }
 
             // Return the full project object as the frontend expects it
@@ -360,6 +384,8 @@ class ProjectsService {
                 projectName: fullProject.name,
                 assignees: fullProject.assignments.length, // FIXED: use ProjectAssignment count
                 assignedEmployeeIds: fullProject.assignments.map(a => a.employeeId), // For frontend use
+                assignedEmployees: fullProject.assignments.map(a => a.employee?.fullName).filter(Boolean),
+                assignedTo: fullProject.assignedTo || null,
                 tasks: fullProject._count.tasks,
                 tasksData: fullProject.tasks,
                 totalTime: this.formatDuration(totalSeconds),

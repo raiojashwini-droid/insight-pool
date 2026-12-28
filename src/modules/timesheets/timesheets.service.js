@@ -3,9 +3,32 @@ const {
     mondayOf,
     addDays,
     buildDailyBreakdown,
-    summarizeWeek,
-    calculatePay
+    summarizeWeek
 } = require('../../utils/timesheetCalc');
+const { calculateDayPay, buildDayFlags } = require('../../utils/dayPay');
+const { loadHolidays } = require('../../utils/holidays');
+const { tzOffsetMinutes } = require('../../utils/orgTime');
+const { getOrgCurrency } = require('../../utils/orgCurrency');
+const { effectiveStructure } = require('../../utils/monthlyPay');
+const { workingDaysInMonth, monthlyGrossOf } = require('../../utils/salaryCalc');
+
+// What one working day pays. A daily-rate person: the daily rate. A monthly-salary person: the monthly gross
+// of the structure in force that month divided by the working days of the month (the same day value the payslip uses).
+const dayRateFor = async (prismaClient, employee, organizationId, weekStartKey, weekEndKey, workDays) => {
+    if (!employee || employee.payRateType !== 'MONTHLY' || !prismaClient.salaryStructure) return employee.dailyRate;
+    try {
+        const structures = await prismaClient.salaryStructure.findMany({
+            where: { organizationId, employeeId: employee.id, effectiveFrom: { lte: new Date(`${weekEndKey}T00:00:00Z`) } },
+            orderBy: { effectiveFrom: 'desc' }
+        });
+        const structure = effectiveStructure(structures, weekEndKey);
+        if (!structure) return employee.dailyRate; // the salary starts later: the daily rate still applies
+        const days = workingDaysInMonth(weekEndKey.slice(0, 7), workDays);
+        return days > 0 ? monthlyGrossOf(structure) / days : 0;
+    } catch {
+        return employee.dailyRate;
+    }
+};
 
 const timesheetsService = {
     /**
@@ -117,9 +140,26 @@ const timesheetsService = {
         const otConfig = await timesheetsService.getOvertimeConfig(organizationId, employeeId, options);
 
         // Compute 7-day breakdown and week rollup with break deductions & interval merging
-        const days = buildDailyBreakdown(attendance, manualTimes, breakLogs, weekStart);
+        const org = await prisma.organization.findUnique({ where: { id: organizationId }, select: { timeZone: true, workDays: true } });
+        const days = buildDailyBreakdown(attendance, manualTimes, breakLogs, weekStart, Date.now(), tzOffsetMinutes(org && org.timeZone, startMs));
         const summary = summarizeWeek(days, otConfig.thresholdMinutes);
-        const pay = calculatePay(summary.regularMinutes, summary.overtimeMinutes, employee.hourlyRate, otConfig.multiplierPct);
+        // Approved paid leave and paid holidays on working days are paid as a full day; unpaid leave is not
+        const leaves = await prisma.timeOff.findMany({
+            where: {
+                employeeId,
+                organizationId,
+                status: 'APPROVED',
+                startDate: { lte: endMs },
+                endDate: { gte: startMs }
+            }
+        });
+        const holidays = await loadHolidays(organizationId, startMs, endMs);
+        const dayFlags = buildDayFlags({ leaves, holidays, startKey: weekStart, endKey: addDays(weekStart, 6), workDays: org && org.workDays });
+        const dayPay = calculateDayPay(days.map(day => ({ date: day.date, minutes: day.minutes, override: day.override, ...dayFlags.get(day.date) })), await dayRateFor(prisma, employee, organizationId, weekStart, addDays(weekStart, 6), org && org.workDays));
+        const pay = { totalPay: dayPay.totalPay };
+        // Overtime is the time beyond a full day, day by day (not a weekly threshold)
+        const overtimeMinutes = dayPay.overtimeMinutes;
+        const regularMinutes = Math.max(0, summary.totalMinutes - overtimeMinutes);
 
         // Find or create Timesheet record
         let timesheet = await prisma.timesheet.findUnique({
@@ -145,8 +185,8 @@ const timesheetsService = {
                     weekStart,
                     status: 'DRAFT',
                     totalMinutes: summary.totalMinutes,
-                    regularMinutes: summary.regularMinutes,
-                    overtimeMinutes: summary.overtimeMinutes,
+                    regularMinutes,
+                    overtimeMinutes,
                     totalPay: pay.totalPay
                 },
                 include: {
@@ -155,14 +195,15 @@ const timesheetsService = {
                     }
                 }
             });
-        } else if (timesheet.status === 'DRAFT' || timesheet.status === 'REJECTED') {
-            // Keep DRAFT / REJECTED timesheet metrics synchronized with current live tracked hours
+        } else if (timesheet.status === 'DRAFT' || timesheet.status === 'REJECTED' || (options.refresh && timesheet.status === 'SUBMITTED')) {
+            // Keep DRAFT / REJECTED timesheet metrics synchronized with current live tracked hours.
+            // A SUBMITTED one is refreshed only when it is about to be approved (a leave may have been approved since).
             timesheet = await prisma.timesheet.update({
                 where: { id: timesheet.id },
                 data: {
                     totalMinutes: summary.totalMinutes,
-                    regularMinutes: summary.regularMinutes,
-                    overtimeMinutes: summary.overtimeMinutes,
+                    regularMinutes,
+                    overtimeMinutes,
                     totalPay: pay.totalPay
                 },
                 include: {
@@ -173,7 +214,7 @@ const timesheetsService = {
             });
         }
 
-        const isLive = timesheet.status === 'DRAFT' || timesheet.status === 'REJECTED';
+        const isLive = timesheet.status === 'DRAFT' || timesheet.status === 'REJECTED' || (options.refresh && timesheet.status === 'SUBMITTED');
 
         return {
             timesheetId: timesheet.id,
@@ -181,23 +222,28 @@ const timesheetsService = {
             employeeName: employee.fullName,
             employeeEmail: employee.email,
             teamName: employee.team?.name || 'General',
-            hourlyRate: employee.hourlyRate,
+            dailyRate: dayPay.dailyRate,
+            fullDays: dayPay.fullDays,
+            halfDays: dayPay.halfDays,
+            leaveDays: dayPay.leaveDays,
+            unpaidLeaveDays: dayPay.unpaidLeaveDays,
+            holidayDays: dayPay.holidayDays,
+            payableDays: dayPay.payableDays,
             weekStart,
             weekEnd: addDays(weekStart, 6),
             status: timesheet.status,
             submittedAt: timesheet.submittedAt,
-            days,
+            days: days.map((day, index) => ({ ...day, dayValue: dayPay.days[index].value, leave: dayPay.days[index].leave, status: dayPay.days[index].status })),
             totalMinutes: isLive ? summary.totalMinutes : timesheet.totalMinutes,
-            regularMinutes: isLive ? summary.regularMinutes : timesheet.regularMinutes,
-            overtimeMinutes: isLive ? summary.overtimeMinutes : timesheet.overtimeMinutes,
-            overThreshold: (isLive ? summary.overtimeMinutes : timesheet.overtimeMinutes) > 0,
-            regularPay: pay.regularPay,
-            overtimePay: pay.overtimePay,
+            regularMinutes: isLive ? regularMinutes : timesheet.regularMinutes,
+            overtimeMinutes: isLive ? overtimeMinutes : timesheet.overtimeMinutes,
+            overtimePay: isLive ? dayPay.overtimePay : null,
+            overThreshold: (isLive ? overtimeMinutes : timesheet.overtimeMinutes) > 0,
             totalPay: isLive ? pay.totalPay : timesheet.totalPay,
             totalGrossMinutes: summary.totalGrossMinutes,
             totalBreakMinutes: summary.totalBreakMinutes,
-            otThresholdMinutes: otConfig.thresholdMinutes,
-            otMultiplierPct: otConfig.multiplierPct,
+            otThresholdMinutes: dayPay.rules.fullDayMinutes,
+            otMultiplierPct: Math.round(dayPay.rules.overtimeMultiplier * 100),
             approvals: timesheet.approvals
         };
     },
@@ -437,6 +483,11 @@ const timesheetsService = {
             throw new Error('A rejection comment is required when rejecting a timesheet');
         }
 
+        // Freeze the latest numbers on approval, so leave approved after the submit is paid
+        if (normalizedDecision === 'APPROVED') {
+            await timesheetsService.getWeeklyTimesheet(organizationId, timesheet.employeeId, timesheet.weekStart, { refresh: true });
+        }
+
         // Update status and append approval record in a transaction
         await prisma.$transaction([
             prisma.timesheet.update({
@@ -486,6 +537,7 @@ const timesheetsService = {
         const weekStart = mondayOf(weekInput || new Date());
         const timesheets = await timesheetsService.getWeeklyTimesheetsAll(organizationId, weekStart, options, requester);
 
+        const currency = await getOrgCurrency(organizationId);
         const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
         const headers = [
             'Employee Name',
@@ -495,13 +547,17 @@ const timesheetsService = {
             'Period End',
             'Gross Hours',
             'Break Hours',
-            'Regular Hours',
-            'Overtime Hours',
             'Total Hours',
-            'Hourly Rate',
-            'Regular Pay',
-            'Overtime Pay',
-            'Total Pay',
+            `Daily Rate (${currency})`,
+            'Full Days',
+            'Half Days',
+            'Paid Leave Days',
+            'Unpaid Leave Days',
+            'Paid Holidays',
+            'Payable Days',
+            'Overtime Hours',
+            `Overtime Pay (${currency})`,
+            `Total Pay (${currency})`,
             'Status'
         ];
 
@@ -513,12 +569,16 @@ const timesheetsService = {
             t.weekEnd,
             (((t.totalGrossMinutes != null ? t.totalGrossMinutes : t.totalMinutes)) / 60).toFixed(2),
             (((t.totalBreakMinutes || 0)) / 60).toFixed(2),
-            (t.regularMinutes / 60).toFixed(2),
-            (t.overtimeMinutes / 60).toFixed(2),
             (t.totalMinutes / 60).toFixed(2),
-            t.hourlyRate.toFixed(2),
-            t.regularPay.toFixed(2),
-            t.overtimePay.toFixed(2),
+            t.dailyRate.toFixed(2),
+            t.fullDays,
+            t.halfDays,
+            t.leaveDays || 0,
+            t.unpaidLeaveDays || 0,
+            t.holidayDays || 0,
+            t.payableDays,
+            ((t.overtimeMinutes || 0) / 60).toFixed(2),
+            (t.overtimePay || 0).toFixed(2),
             t.totalPay.toFixed(2),
             t.status
         ]);
@@ -549,6 +609,9 @@ const timesheetsService = {
             err.statusCode = 404;
             throw err;
         }
+
+        // The days of a locked month can not change, so its timesheets stay as they are
+        await require('../attendance/attendanceLock.service').assertRangeOpen(organizationId, timesheet.weekStart, addDays(timesheet.weekStart, 6), timesheet.employeeId);
 
         // Permissions: Only Admin or Manager can reopen
         if (requester.role === 'EMPLOYEE') {

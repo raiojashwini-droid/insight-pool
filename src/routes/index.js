@@ -24,12 +24,17 @@ const agentRoutes = require('../modules/agent/agent.routes');
 const goalsRoutes = require('../modules/goals/goals.routes');
 const videosRoutes = require('../modules/videos/videos.routes');
 const timesheetsRoutes = require('../modules/timesheets/timesheets.routes');
+const currencyRoutes = require('../modules/currency/currency.routes');
+const salaryRoutes = require('../modules/salary/salary.routes');
 const notificationsRoutes = require('../modules/notifications/notifications.routes');
 const webhookIngressRoutes = require('../modules/webhooks/webhookIngress.routes');
 const processMiningRoutes = require('../modules/process-mining/processMining.routes');
 const complianceReadinessRoutes = require('../modules/compliance-readiness/complianceReadiness.routes');
 const integrationsRoutes = require('../modules/integrations/integrations.routes');
 const aiRoutes = require('../modules/ai/ai.routes');
+const rosterRoutes = require('../modules/roster/roster.routes');
+const leaveBalanceRoutes = require('../modules/leave-balance/leaveBalance.routes');
+const attendanceCorrectionRoutes = require('../modules/attendance-correction/attendanceCorrection.routes');
 const { successResponse } = require('../utils/response');
 
 // Routes
@@ -47,6 +52,8 @@ router.use('/tasks', tasksRoutes);
 router.use('/location', locationRoutes);
 router.use('/reports', reportsRoutes);
 router.use('/payroll', payrollRoutes);
+router.use('/currency', currencyRoutes);
+router.use('/salary', salaryRoutes);
 router.use('/monitoring', monitoringRoutes);
 router.use('/compliance', complianceRoutes);
 router.use('/dashboard', dashboardRoutes);
@@ -63,6 +70,9 @@ router.use('/process-mining', processMiningRoutes);
 router.use('/compliance-readiness', complianceReadinessRoutes);
 router.use('/integrations', integrationsRoutes);
 router.use('/ai', aiRoutes);
+router.use('/roster', rosterRoutes);
+router.use('/leave-balance', leaveBalanceRoutes);
+router.use('/attendance-corrections', attendanceCorrectionRoutes);
 
 router.get('/health', (req, res) => {
     return successResponse(res, null, 'Backend Running', 200);

@@ -56,11 +56,11 @@ const getEmployeeDashboard = async (req, res) => {
     if (!employeeId && (req.user.userId || req.user.id)) {
       const user = await prisma.user.findUnique({
         where: { id: req.user.userId || req.user.id },
-        select: { employeeId: true, organizationId: true }
+        select: { employeeId: true, employee: { select: { organizationId: true } } }
       });
       if (user?.employeeId) {
         employeeId = user.employeeId;
-        if (!organizationId) organizationId = user.organizationId;
+        if (!organizationId) organizationId = user.employee?.organizationId;
       }
     }
     if (!employeeId && req.user.email) {
