@@ -52,7 +52,7 @@ class ScreenshotsService {
         return await prisma.screenshot.findUnique({
             where: { id },
             include: {
-                employee: true
+                employee: { select: { id: true, fullName: true, email: true, avatar: true, role: true, teamId: true } } // no pay
             }
         });
     }

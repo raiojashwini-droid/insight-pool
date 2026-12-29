@@ -1,7 +1,7 @@
 const prisma = require('../../config/db');
 const { mergeIntervals, subtractIntervals } = require('../../utils/timesheetCalc');
 const { sendMail } = require('../../utils/email.service');
-const { calculateDayPay, dailyMinutesInRange, buildDayFlags } = require('../../utils/dayPay');
+const { calculateDayPay, cleanRules: cleanDayRules, dailyMinutesInRange, buildDayFlags } = require('../../utils/dayPay');
 const { loadHolidays } = require('../../utils/holidays');
 const { formatMoney } = require('../../utils/money');
 const { getOrgCurrency } = require('../../utils/orgCurrency');
@@ -15,7 +15,7 @@ const dayKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDa
 
 // Pay by the day, from the attendance, manual time and breaks loaded for this employee
 // Approved paid leave and paid holidays on working days count as a paid day; unpaid leave and unpaid holidays do not
-const payForPeriod = (emp, start, end, now, offsetMinutes = 0, workDays, holidays = []) => calculateDayPay(
+const payForPeriod = (emp, start, end, now, offsetMinutes = 0, workDays, holidays = [], rules) => calculateDayPay(
     dailyMinutesInRange({
         attendance: emp.attendance || [],
         manual: emp.manualTimeEntries || [],
@@ -26,7 +26,8 @@ const payForPeriod = (emp, start, end, now, offsetMinutes = 0, workDays, holiday
         offsetMinutes,
         dayFlags: buildDayFlags({ leaves: emp.timeOffs || [], holidays, startKey: dayKey(start), endKey: dayKey(end), workDays })
     }),
-    emp.dailyRate
+    emp.dailyRate,
+    rules
 );
 
 // Local date from a "YYYY-MM-DD" key (the same local-day convention as dayKey)
@@ -48,10 +49,11 @@ const monthlyPayFor = (emp, org, start, end, now, offsetMinutes, holidays, saved
         const last = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0)).getUTCDate();
         if (counts && startKey === `${month}-01` && endKey === `${month}-${String(last).padStart(2, '0')}`) {
             const rate = Number(emp.dailyRate) || 0;
-            const overtimePay = Math.round(((counts.overtimeMinutes || 0) / 60) * (rate / 8) * 1.5 * 100) / 100;
+            const day = cleanDayRules(org && org.payrollSetting);
+            const overtimePay = day.overtimeEnabled ? Math.round(((counts.overtimeMinutes || 0) / 60) * (rate / (day.fullDayMinutes / 60)) * day.overtimeMultiplier * 100) / 100 : 0;
             return { ...counts, overtimePay, totalPay: Math.round(((counts.payableDays || 0) * rate + overtimePay) * 100) / 100, dailyRate: rate };
         }
-        return payForPeriod(emp, dateFromKey(startKey), dateFromKey(endKey), now, offsetMinutes, org && org.workDays, holidays);
+        return payForPeriod(emp, dateFromKey(startKey), dateFromKey(endKey), now, offsetMinutes, org && org.workDays, holidays, org && org.payrollSetting);
     }
 });
 
@@ -224,7 +226,7 @@ const getPayrollSummary = async (organizationId, params = {}, requester = { role
 
             const netSeconds = netWork.reduce((acc, [s, e]) => acc + (e - s), 0) / 1000;
             const empHours = netSeconds / 3600;
-            const empPay = payForPeriod(emp, start, end, now, offsetMinutes, org && org.workDays, holidays).totalPay;
+            const empPay = payForPeriod(emp, start, end, now, offsetMinutes, org && org.workDays, holidays, org && org.payrollSetting).totalPay;
 
             totalHours += empHours;
             totalGross += empPay;
@@ -379,7 +381,7 @@ const getPayrollRecords = async (organizationId, startDate, endDate, params = {}
         let timesheetStatus = 'PENDING_APPROVAL';
 
         // Days worked come from the tracked time; an approved timesheet keeps the pay it was approved with
-        const dayPay = payForPeriod(emp, start, end, now, offsetMinutes, org && org.workDays, holidays);
+        const dayPay = payForPeriod(emp, start, end, now, offsetMinutes, org && org.workDays, holidays, org && org.payrollSetting);
 
         if (hasApprovedTimesheets) {
             // Authoritative: Use approved timesheet hours & pay

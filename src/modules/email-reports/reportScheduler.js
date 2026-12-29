@@ -237,7 +237,7 @@ class ReportScheduler {
                 });
             }
 
-            console.log(`[ReportScheduler] Report "${report.title}" successfully dispatched to [${recipients.join(', ')}]`);
+            console.log(`[ReportScheduler] Report "${report.title}" successfully dispatched to ${recipients.length} recipient(s)`);
             return { success: true, fileName, recipients, simulated: mailResult.simulated || false };
         } catch (err) {
             console.error(`[ReportScheduler] Failed to dispatch report ${report.id}:`, err);

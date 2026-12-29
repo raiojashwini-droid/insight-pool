@@ -61,13 +61,7 @@ class ComplianceService {
     }
 
     async getAuditLogs(organizationId, search = '') {
-        const orgCondition = organizationId && organizationId !== 'default-org-id'
-            ? { in: [organizationId, 'default-org-id'] }
-            : (organizationId || 'default-org-id');
-
-        const whereClause = {
-            organizationId: orgCondition,
-        };
+        const whereClause = { organizationId };
 
         if (search) {
             whereClause.AND = [

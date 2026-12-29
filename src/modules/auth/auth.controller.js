@@ -1,4 +1,5 @@
 const authService = require('./auth.service');
+const tokenRevocation = require('../../utils/tokenRevocation');
 const { successResponse, errorResponse } = require('../../utils/response');
 const { registerSchema, registerAdminSchema, loginSchema } = require('./auth.validation');
 
@@ -35,6 +36,8 @@ const login = async (req, res, next) => {
 const logout = async (req, res, next) => {
     try {
         await authService.logout(req.user.employeeId);
+        // Only the token of this device stops working; the other devices stay logged in
+        await tokenRevocation.revoke(req.user);
         return successResponse(res, null, 'Logout successful');
     } catch (error) {
         next(error);
@@ -62,8 +65,9 @@ const updateProfile = async (req, res, next) => {
 const changePassword = async (req, res, next) => {
     try {
         const { currentPassword, newPassword } = req.body;
-        await authService.changePassword(req.user.userId, currentPassword, newPassword);
-        return successResponse(res, null, 'Password changed successfully');
+        const token = await authService.changePassword(req.user.userId, currentPassword, newPassword);
+        // The old tokens of every device stopped; this is the new one for the device that changed the password
+        return successResponse(res, { token }, 'Password changed successfully');
     } catch (error) {
         next(error);
     }

@@ -9,7 +9,7 @@ async function touchAgentLastSeen(employeeId) {
     const now = new Date();
     try {
         await prisma.agent.updateMany({
-            where: { employeeId },
+            where: { employeeId, status: { notIn: ['pending', 'rejected'] } },
             data: { lastSeen: now, status: 'active' },
         });
         await prisma.employee.update({

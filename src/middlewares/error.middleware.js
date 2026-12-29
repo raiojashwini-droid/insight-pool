@@ -25,6 +25,14 @@ const errorMiddleware = (err, req, res, next) => {
         return errorResponse(res, message, 400);
     }
 
+    // The record is gone or is still in use by another record
+    if (err.code === 'P2025') {
+        return errorResponse(res, 'This record was not found.', 404);
+    }
+    if (err.code === 'P2003') {
+        return errorResponse(res, 'This record is linked to other data. Remove or change that first.', 409);
+    }
+
     // JWT error
     if (err.name === 'JsonWebTokenError') {
         return errorResponse(res, 'Invalid token. Please log in again!', 401);
@@ -36,6 +44,7 @@ const errorMiddleware = (err, req, res, next) => {
 
     // Default error
     const statusCode = err.statusCode || 500;
+    // errorResponse hides technical text (database, file paths) from the person; it stays in the log above
     const message = err.message || 'Internal Server Error';
 
     errorResponse(res, message, statusCode);

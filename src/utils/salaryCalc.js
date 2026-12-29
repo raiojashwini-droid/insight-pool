@@ -31,7 +31,12 @@ const DEFAULT_RULES = Object.freeze({
     pfCeilingOn: true,
     esicEmployeeRate: 0.75,
     esicEmployerRate: 3.25,
-    esicGrossLimit: 21000
+    esicGrossLimit: 21000,
+    // Overtime and day length (the same rules the day pay uses)
+    overtimeEnabled: true,
+    overtimeMultiplier: 1.5,
+    fullDayMinutes: 480,
+    halfDayMinutes: 240
 });
 
 const money = (value) => {
@@ -103,10 +108,13 @@ const calculateSalary = ({
     workingDays = 0,
     overtimeMinutes = 0,
     currency = 'INR',
-    fullDayMinutes = 480,
-    overtimeMultiplier = 1.5
+    fullDayMinutes,
+    overtimeMultiplier
 } = {}) => {
     const r = cleanRules(rules);
+    // The organization rules apply unless the caller passes its own
+    if (fullDayMinutes === undefined) fullDayMinutes = r.fullDayMinutes;
+    if (overtimeMultiplier === undefined) overtimeMultiplier = r.overtimeMultiplier;
     const round = (v) => roundMoney(v, currency);
     const wd = Math.max(0, Number(workingDays) || 0);
     const payable = money(payableDays);
@@ -122,7 +130,9 @@ const calculateSalary = ({
     const extraDays = wd > 0 ? Math.max(0, payable - wd) : 0;
     const extraDaysPay = round(dailyRate * extraDays);
     const hoursInDay = Math.max(1, Number(fullDayMinutes) || 480) / 60;
-    const overtimePay = round((money(overtimeMinutes) / 60) * (dailyRate / hoursInDay) * Math.max(1, Number(overtimeMultiplier) || 1.5));
+    const overtimePay = r.overtimeEnabled
+        ? round((money(overtimeMinutes) / 60) * (dailyRate / hoursInDay) * Math.max(1, Number(overtimeMultiplier) || 1.5))
+        : 0;
 
     const grossEarned = round(earnedBase + extraDaysPay + overtimePay);
     const basicEarned = (earnings.find(line => line.key === 'basic') || { amount: 0 }).amount;

@@ -11,7 +11,6 @@ router.use(authMiddleware);
 router.post('/', roleMiddleware(['ADMIN', 'MANAGER']), access(), projectsController.createProject);
 router.get('/', access(), projectsController.getProjects);
 router.post('/assign', roleMiddleware(['ADMIN', 'MANAGER']), access(), projectsController.assignEmployees);
-router.post('/log-time', access(), projectsController.logTime);
 router.put('/:id', roleMiddleware(['ADMIN', 'MANAGER']), access({ id: 'project' }), projectsController.updateProject);
 router.delete('/:id', roleMiddleware(['ADMIN', 'MANAGER']), access({ id: 'project' }), projectsController.deleteProject);
 

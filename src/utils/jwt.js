@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const { JWT_SECRET } = require('../config/env');
 
@@ -7,7 +8,8 @@ const { JWT_SECRET } = require('../config/env');
  * @returns {string} token
  */
 const generateToken = (payload) => {
-    return jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+    // jwtid: every token has its own id, so a logout can stop just this one
+    return jwt.sign(payload, JWT_SECRET, { expiresIn: '7d', jwtid: crypto.randomUUID() });
 };
 
 /**

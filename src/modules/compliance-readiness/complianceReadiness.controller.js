@@ -1,5 +1,6 @@
 const complianceReadinessService = require('./complianceReadiness.service');
 const { successResponse, errorResponse } = require('../../utils/response');
+const { getOrganizationId } = require('../../utils/orgId');
 
 class ComplianceReadinessController {
     /**
@@ -8,12 +9,12 @@ class ComplianceReadinessController {
      */
     async getAssessment(req, res) {
         try {
-            const orgId = req.user?.organizationId || req.query.organizationId || null;
+            const orgId = await getOrganizationId(req);
             const data = await complianceReadinessService.getComplianceAssessment(orgId);
             return successResponse(res, data, 'Compliance assessment retrieved successfully', 200);
         } catch (error) {
             console.error('Compliance Readiness Assessment Error:', error);
-            return errorResponse(res, error.message || 'Failed to retrieve compliance assessment', 500);
+            return errorResponse(res, error.message || 'Failed to retrieve compliance assessment', error.statusCode || 500);
         }
     }
 
@@ -23,12 +24,12 @@ class ComplianceReadinessController {
      */
     async downloadEvidencePackage(req, res) {
         try {
-            const orgId = req.user?.organizationId || req.query.organizationId || null;
+            const orgId = await getOrganizationId(req);
             const packageData = await complianceReadinessService.generateEvidencePackage(orgId);
             return successResponse(res, packageData, 'Evidence package generated successfully', 200);
         } catch (error) {
             console.error('Compliance Evidence Package Error:', error);
-            return errorResponse(res, error.message || 'Failed to generate evidence package', 500);
+            return errorResponse(res, error.message || 'Failed to generate evidence package', error.statusCode || 500);
         }
     }
 }

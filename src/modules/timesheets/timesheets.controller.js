@@ -2,7 +2,14 @@ const timesheetsService = require('./timesheets.service');
 const { successResponse, errorResponse } = require('../../utils/response');
 const { getOrganizationId } = require('../../utils/orgId');
 const { isValidDate } = require('../../utils/timesheetCalc');
+const { assertOwnTeam } = require('../../utils/managerTeam');
 const prisma = require('../../config/db');
+
+// Pay is for the admin and for the person themselves: a manager gets the hours and days of the team only
+const PAY_FIELDS = ['dailyRate', 'overtimePay', 'totalPay'];
+const forViewer = (user, sheet) => (user.role === 'MANAGER' && sheet && sheet.employeeId !== user.employeeId
+    ? Object.fromEntries(Object.entries(sheet).filter(([key]) => !PAY_FIELDS.includes(key)))
+    : sheet);
 
 const timesheetsController = {
     /**
@@ -50,30 +57,10 @@ const timesheetsController = {
                     return errorResponse(res, 'Admin accounts do not have trackable timesheets', 400);
                 }
 
-                // If requester is a Manager, enforce team-level authorization
-                // If requester is a Manager, enforce role and team-level authorization
-                if (role === 'MANAGER' && targetEmployeeId !== employeeId) {
-                    const targetEmpRole = await prisma.employee.findUnique({
-                        where: { id: targetEmployeeId },
-                        select: { role: true, teamId: true }
-                    });
-
-                    if (targetEmpRole?.role === 'ADMIN') {
-                        return errorResponse(res, 'Access denied: You cannot access admin timesheets', 403);
-                    }
-
-                    const manager = await prisma.employee.findUnique({
-                        where: { id: employeeId },
-                        select: { teamId: true }
-                    });
-
-                    if (manager?.teamId && manager.teamId !== targetEmployee.teamId) {
-                        return errorResponse(res, 'Access denied: You can only access timesheets for employees in your assigned team', 403);
-                    }
-                }
+                await assertOwnTeam(req.user, [targetEmployeeId], 'Access denied: You can only access timesheets for employees in your assigned team');
 
                 const timesheet = await timesheetsService.getWeeklyTimesheet(organizationId, targetEmployeeId, weekStart, options);
-                return successResponse(res, timesheet, 'Weekly timesheet fetched successfully');
+                return successResponse(res, forViewer(req.user, timesheet), 'Weekly timesheet fetched successfully');
             }
 
             const allTimesheets = await timesheetsService.getWeeklyTimesheetsAll(
@@ -82,7 +69,7 @@ const timesheetsController = {
                 options,
                 req.user
             );
-            return successResponse(res, allTimesheets, 'Weekly timesheets fetched successfully');
+            return successResponse(res, allTimesheets.map(sheet => forViewer(req.user, sheet)), 'Weekly timesheets fetched successfully');
         } catch (error) {
             const status = error.statusCode || (error.message?.includes('Invalid date') ? 400 : 500);
             return errorResponse(res, error.message, status);
@@ -143,7 +130,7 @@ const timesheetsController = {
                 ...req.user,
                 filterStatus: req.query.status
             });
-            return successResponse(res, queue, 'Approval queue fetched successfully');
+            return successResponse(res, queue.map(sheet => forViewer(req.user, sheet)), 'Approval queue fetched successfully');
         } catch (error) {
             return errorResponse(res, error.message, 500);
         }
@@ -164,7 +151,7 @@ const timesheetsController = {
             const timesheetId = req.params.id;
             const comment = req.body?.comment || 'Approved';
             const result = await timesheetsService.decideTimesheet(organizationId, timesheetId, req.user, 'APPROVED', comment);
-            return successResponse(res, result, 'Timesheet approved successfully');
+            return successResponse(res, forViewer(req.user, result), 'Timesheet approved successfully');
         } catch (error) {
             const status = error.message.includes('Access denied') ? 403 : 400;
             return errorResponse(res, error.message, status);
@@ -191,7 +178,7 @@ const timesheetsController = {
             }
 
             const result = await timesheetsService.decideTimesheet(organizationId, timesheetId, req.user, 'REJECTED', comment);
-            return successResponse(res, result, 'Timesheet rejected successfully');
+            return successResponse(res, forViewer(req.user, result), 'Timesheet rejected successfully');
         } catch (error) {
             const status = error.message.includes('Access denied') ? 403 : 400;
             return errorResponse(res, error.message, status);
@@ -253,7 +240,7 @@ const timesheetsController = {
             );
 
             res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', `attachment; filename="payroll-${weekStart}.csv"`);
+            res.setHeader('Content-Disposition', `attachment; filename="${role === 'ADMIN' ? 'payroll' : 'timesheets'}-${weekStart}.csv"`);
             return res.status(200).send(csvContent);
         } catch (error) {
             const status = error.statusCode || (error.message?.includes('Invalid date') ? 400 : 500);
@@ -275,7 +262,7 @@ const timesheetsController = {
             }
 
             const result = await timesheetsService.reopenTimesheet(organizationId, timesheetId, req.user, reason);
-            return successResponse(res, result, 'Timesheet reopened successfully');
+            return successResponse(res, forViewer(req.user, result), 'Timesheet reopened successfully');
         } catch (error) {
             const status = error.statusCode || (error.message.includes('Access denied') ? 403 : 400);
             return errorResponse(res, error.message, status);

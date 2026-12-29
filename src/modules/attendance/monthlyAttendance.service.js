@@ -31,7 +31,7 @@ const getMonthlyAttendance = async (organizationId, monthInput, filters = {}, re
     const nowMs = Date.now();
     const org = await prisma.organization.findUnique({
         where: { id: organizationId },
-        select: { timeZone: true, workDays: true }
+        select: { timeZone: true, workDays: true, payrollSetting: true }
     });
     const offsetMinutes = tzOffsetMinutes(org && org.timeZone, new Date(nowMs));
     const todayKey = new Date(nowMs + offsetMinutes * 60000).toISOString().slice(0, 10);
@@ -159,7 +159,7 @@ const getMonthlyAttendance = async (organizationId, monthInput, filters = {}, re
         for (let d = startKey; d <= endKey; d = addDays(d, 1)) {
             dayInputs.push({ date: d, minutes: (worked.get(d) || {}).minutes || 0, override: (worked.get(d) || {}).override, ...flags.get(d) });
         }
-        const pay = calculateDayPay(dayInputs, 0);
+        const pay = calculateDayPay(dayInputs, 0, org && org.payrollSetting);
         const joinedKey = new Date(emp.createdAt).toISOString().slice(0, 10);
 
         const days = pay.days.map(day => {

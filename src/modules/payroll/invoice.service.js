@@ -1,8 +1,7 @@
 const prisma = require('../../config/db');
 const { getOrgCurrency } = require('../../utils/orgCurrency');
 const { roundMoney } = require('../../utils/money');
-const { mondayOf, addDays } = require('../../utils/timesheetCalc');
-const { tzOffsetMinutes } = require('../../utils/orgTime');
+const { addDays } = require('../../utils/timesheetCalc');
 const { createAuditLog } = require('../../utils/audit.util');
 const { sendMail } = require('../../utils/email.service');
 const { invoicePage, invoiceEmail } = require('./invoice.template');
@@ -49,7 +48,7 @@ const audit = (organizationId, admin, ip, action, invoice, extra = {}) => create
 });
 
 // Frees the time of an invoice, so it can be billed again
-const releaseTime = (invoiceId) => prisma.projectTimeLog.updateMany({ where: { invoiceId }, data: { invoiceId: null } });
+const releaseTime = (invoiceId, client) => client.projectTimeEntry.updateMany({ where: { invoiceId }, data: { invoiceId: null } });
 
 /** The next INV-001 style number (numbers are unique across the system, so the highest one anywhere is used) */
 const nextInvoiceNumber = async () => {
@@ -103,9 +102,8 @@ const createInvoice = async (organizationId, data, admin, ip) => {
 };
 
 /**
- * What can be billed for a project in a period.
- * Only time of a person whose timesheet for that week is APPROVED counts.
- * Time already on another invoice is left out, so nothing is billed twice.
+ * What can be billed for a project in a period: approved, billable project time (timer, agent and typed by hand).
+ * Time already on another invoice is left out, so nothing is billed twice. One line per phase and person.
  */
 const buildBilling = async (organizationId, { projectId, periodStart, periodEnd }) => {
     if (!projectId) throw fail('Choose a project');
@@ -116,55 +114,41 @@ const buildBilling = async (organizationId, { projectId, periodStart, periodEnd 
     const project = await prisma.project.findFirst({ where: { id: projectId, organizationId } });
     if (!project) throw fail('Project not found', 404);
 
-    const org = await getOrg(organizationId);
-    const offsetMin = tzOffsetMinutes(org.timeZone, dayDate(periodStart));
-    const from = new Date(dayDate(periodStart).getTime() - offsetMin * 60000);
-    const to = new Date(dayDate(addDays(periodEnd, 1)).getTime() - offsetMin * 60000);
-
-    const logs = await prisma.projectTimeLog.findMany({
-        where: { projectId, loggedAt: { gte: from, lt: to } },
-        select: { id: true, employeeId: true, duration: true, loggedAt: true, invoiceId: true }
+    const entries = await prisma.projectTimeEntry.findMany({
+        where: { organizationId, projectId, date: { gte: dayDate(periodStart), lte: dayDate(periodEnd) } },
+        select: {
+            id: true, employeeId: true, phaseId: true, duration: true, billable: true, status: true, invoiceId: true,
+            employee: { select: { fullName: true } },
+            phase: { select: { name: true, sortOrder: true } }
+        }
     });
 
-    const weekOf = (log) => mondayOf(new Date(new Date(log.loggedAt).getTime() + offsetMin * 60000).toISOString().slice(0, 10));
-    const employeeIds = [...new Set(logs.map((l) => l.employeeId))];
-    const approvedWeeks = new Set();
-    if (employeeIds.length) {
-        const sheets = await prisma.timesheet.findMany({
-            where: { organizationId, employeeId: { in: employeeIds }, status: 'APPROVED' },
-            select: { employeeId: true, weekStart: true }
-        });
-        sheets.forEach((s) => approvedWeeks.add(`${s.employeeId}|${s.weekStart}`));
-    }
-    const people = employeeIds.length
-        ? await prisma.employee.findMany({ where: { id: { in: employeeIds } }, select: { id: true, fullName: true } })
-        : [];
-    const nameOf = Object.fromEntries(people.map((p) => [p.id, p.fullName]));
-
-    const byPerson = new Map();
-    let notApprovedSeconds = 0;
-    let alreadyInvoicedSeconds = 0;
-    for (const log of logs) {
-        const seconds = Math.max(0, num(log.duration));
-        if (log.invoiceId) { alreadyInvoicedSeconds += seconds; continue; }
-        if (!approvedWeeks.has(`${log.employeeId}|${weekOf(log)}`)) { notApprovedSeconds += seconds; continue; }
-        const row = byPerson.get(log.employeeId) || { employeeId: log.employeeId, seconds: 0, logIds: [] };
-        row.seconds += seconds;
-        row.logIds.push(log.id);
-        byPerson.set(log.employeeId, row);
+    const lines = new Map();
+    const skipped = { alreadyInvoiced: 0, nonBillable: 0, notApproved: 0 };
+    for (const entry of entries) {
+        const reason = (entry.invoiceId && 'alreadyInvoiced') || (!entry.billable && 'nonBillable') || (entry.status !== 'APPROVED' && 'notApproved');
+        if (reason) { skipped[reason] += entry.duration; continue; }
+        const key = `${entry.employeeId}|${entry.phaseId || ''}`;
+        const line = lines.get(key) || {
+            key,
+            employeeId: entry.employeeId,
+            employeeName: entry.employee?.fullName || 'Employee',
+            phaseName: entry.phase?.name || '',
+            phaseOrder: entry.phase ? entry.phase.sortOrder : Infinity, // time without a phase comes last
+            seconds: 0,
+            entryIds: []
+        };
+        line.seconds += entry.duration;
+        line.entryIds.push(entry.id);
+        lines.set(key, line);
     }
 
     const rate = num(project.billableRate);
-    const items = [...byPerson.values()]
-        .filter((row) => row.seconds > 0)
-        .map((row) => ({
-            employeeId: row.employeeId,
-            employeeName: nameOf[row.employeeId] || 'Employee',
-            seconds: row.seconds,
-            hours: Math.round((row.seconds / 3600) * 100) / 100,
-            logIds: row.logIds
-        }))
-        .sort((a, b) => a.employeeName.localeCompare(b.employeeName));
+    const toHours = (seconds) => Math.round((seconds / 3600) * 100) / 100;
+    const items = [...lines.values()]
+        .sort((a, b) => a.phaseOrder - b.phaseOrder || a.phaseName.localeCompare(b.phaseName) || a.employeeName.localeCompare(b.employeeName))
+        .map(({ phaseOrder, ...line }) => ({ ...line, hours: toHours(line.seconds) }))
+        .filter((line) => line.hours > 0); // under 18 seconds: stays free for a later invoice
 
     return {
         project: { id: project.id, name: project.name, clientName: project.clientName || '', billableRate: rate },
@@ -172,8 +156,9 @@ const buildBilling = async (organizationId, { projectId, periodStart, periodEnd 
         periodEnd,
         currency: await getOrgCurrency(organizationId),
         items,
-        notApprovedHours: Math.round((notApprovedSeconds / 3600) * 100) / 100,
-        alreadyInvoicedHours: Math.round((alreadyInvoicedSeconds / 3600) * 100) / 100
+        notApprovedHours: toHours(skipped.notApproved),
+        nonBillableHours: toHours(skipped.nonBillable),
+        alreadyInvoicedHours: toHours(skipped.alreadyInvoiced)
     };
 };
 
@@ -190,8 +175,8 @@ const totalsOf = (lines, taxPercent, discount) => {
 const previewFromTime = async (organizationId, input) => {
     const billing = await buildBilling(organizationId, input);
     const rate = input.rate !== undefined && input.rate !== null && input.rate !== '' ? Math.max(num(input.rate), 0) : billing.project.billableRate;
-    const removed = new Set(Array.isArray(input.removeEmployeeIds) ? input.removeEmployeeIds : []);
-    const items = billing.items.map(({ logIds, ...item }) => ({ ...item, rate, amount: roundMoney(item.hours * rate), removed: removed.has(item.employeeId) }));
+    const removed = new Set(Array.isArray(input.removeKeys) ? input.removeKeys : []);
+    const items = billing.items.map(({ entryIds, ...item }) => ({ ...item, rate, amount: roundMoney(item.hours * rate), removed: removed.has(item.key) }));
     return { ...billing, rate, items, totals: totalsOf(items.filter((i) => !i.removed), input.taxPercent, input.discount) };
 };
 
@@ -199,14 +184,14 @@ const previewFromTime = async (organizationId, input) => {
 const createFromTime = async (organizationId, input, admin, ip) => {
     const billing = await buildBilling(organizationId, input);
     const rate = input.rate !== undefined && input.rate !== null && input.rate !== '' ? Math.max(num(input.rate), 0) : billing.project.billableRate;
-    const removed = new Set(Array.isArray(input.removeEmployeeIds) ? input.removeEmployeeIds : []);
-    const kept = billing.items.filter((item) => !removed.has(item.employeeId));
+    const removed = new Set(Array.isArray(input.removeKeys) ? input.removeKeys : []);
+    const kept = billing.items.filter((item) => !removed.has(item.key));
     if (!kept.length) throw fail('There is no approved time to bill for this project and period');
     if (!(rate > 0)) throw fail('This project has no billing rate. Set a rate on the project, or type one here.');
 
     const lines = kept.map((item) => ({
         employeeId: item.employeeId,
-        description: `${billing.project.name} - ${item.employeeName}`,
+        description: [billing.project.name, item.phaseName, item.employeeName].filter(Boolean).join(' - '),
         hours: item.hours,
         rate,
         amount: roundMoney(item.hours * rate)
@@ -218,7 +203,7 @@ const createFromTime = async (organizationId, input, admin, ip) => {
     if (!clientName) throw fail('Client name is required');
 
     const invoiceNumber = await nextInvoiceNumber();
-    const logIds = kept.flatMap((item) => item.logIds);
+    const entryIds = kept.flatMap((item) => item.entryIds);
 
     const invoice = await prisma.$transaction(async (tx) => {
         const created = await tx.invoice.create({
@@ -242,9 +227,16 @@ const createFromTime = async (organizationId, input, admin, ip) => {
             },
             include: { items: true }
         });
-        // Only time that is still free is taken, so two invoices cannot grab the same time
-        await tx.projectTimeLog.updateMany({ where: { id: { in: logIds }, invoiceId: null }, data: { invoiceId: created.id } });
+        // Every entry must still be free: if another invoice took some of it meanwhile, nothing is saved
+        const { count } = await tx.projectTimeEntry.updateMany({
+            where: { id: { in: entryIds }, invoiceId: null, status: 'APPROVED', billable: true },
+            data: { invoiceId: created.id }
+        });
+        if (count !== entryIds.length) throw fail('Some of this time was just billed or changed. Please check the invoice again.', 409);
         return created;
+    }).catch((error) => {
+        if (error.code === 'P2002') throw fail('Another invoice was created at the same moment. Please try again.', 409); // the same invoice number
+        throw error;
     });
 
     await audit(organizationId, admin, ip, 'Invoice created from approved time', invoice, { projectId: billing.project.id, period: `${billing.periodStart} to ${billing.periodEnd}`, hours: kept.reduce((s, i) => s + i.hours, 0) });
@@ -323,8 +315,10 @@ const cancelInvoice = async (organizationId, id, admin, ip) => {
     const invoice = await loadInvoice(organizationId, id);
     if (invoice.status === 'PAID') throw fail('A paid invoice cannot be cancelled');
     if (invoice.status === 'CANCELLED') throw fail('This invoice is already cancelled');
-    const updated = await prisma.invoice.update({ where: { id }, data: { status: 'CANCELLED' }, include: { items: true } });
-    await releaseTime(id);
+    const updated = await prisma.$transaction(async (tx) => {
+        await releaseTime(id, tx);
+        return tx.invoice.update({ where: { id }, data: { status: 'CANCELLED' }, include: { items: true } });
+    });
     await audit(organizationId, admin, ip, 'Invoice cancelled', updated);
     return withDisplayStatus(updated);
 };
@@ -333,8 +327,10 @@ const cancelInvoice = async (organizationId, id, admin, ip) => {
 const deleteInvoice = async (organizationId, id, admin, ip) => {
     const invoice = await loadInvoice(organizationId, id);
     if (invoice.status !== 'DRAFT') throw fail('Only a draft invoice can be deleted. Cancel it instead.');
-    await releaseTime(id);
-    await prisma.invoice.delete({ where: { id } });
+    await prisma.$transaction(async (tx) => {
+        await releaseTime(id, tx);
+        await tx.invoice.delete({ where: { id } });
+    });
     await audit(organizationId, admin, ip, 'Invoice deleted', invoice);
     return { id };
 };

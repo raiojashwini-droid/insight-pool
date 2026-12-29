@@ -169,7 +169,6 @@ const attendanceService = {
                         where: { organizationId, employeeId, weekStart: weekStartOfToday, status: 'APPROVED' },
                         data: { status: 'DRAFT' }
                     });
-                    console.log(`[AttendanceService] Reopened current week's approved timesheet to DRAFT for clock-in: ${employeeId}`);
                 } else {
                     const err = new Error('Cannot clock in: The timesheet for this past period has already been approved and locked');
                     err.statusCode = 409;
@@ -1194,26 +1193,27 @@ const attendanceService = {
         });
     },
 
-    startBreak: async (employeeId, organizationId) => {
+    startBreak: async (employeeId) => {
         // Validation: Ensure valid IDs are passed
         if (!employeeId || employeeId === '') {
             console.error('[AttendanceService] startBreak failed: employeeId is missing or empty');
             throw new Error('Employee ID is required to start a break');
         }
-        if (!organizationId) {
-            console.warn('[AttendanceService] startBreak: organizationId is missing, using default');
-        }
-
-        console.log(`[AttendanceService] Starting break for employee: ${employeeId}, org: ${organizationId}`);
 
         try {
             // Update employee status to BREAK (Must match Enum exactly: BREAK)
             // Guard: Ensure not deactivated
-            const emp = await prisma.employee.findUnique({ where: { id: employeeId }, select: { status: true } });
-            if (emp && emp.status === 'DEACTIVATED') {
+            const emp = await prisma.employee.findUnique({ where: { id: employeeId }, select: { status: true, organizationId: true } });
+            if (!emp) {
+                const err = new Error('Employee not found');
+                err.statusCode = 404;
+                throw err;
+            }
+            const { organizationId } = emp; // always the employee's own company
+            if (emp.status === 'DEACTIVATED') {
                 throw new Error('Deactivated employees cannot start a break');
             }
-            if (emp && emp.status === 'BREAK') {
+            if (emp.status === 'BREAK') {
                 const err = new Error('Break is already active');
                 err.statusCode = 400;
                 throw err;
@@ -1255,7 +1255,7 @@ const attendanceService = {
             const log = await prisma.activityLog.create({
                 data: {
                     employeeId,
-                    organizationId: organizationId || 'default-org-id',
+                    organizationId,
                     activityType: 'BREAK',
                     productivity: 'NEUTRAL',
                     duration: 0,
@@ -1328,7 +1328,6 @@ const attendanceService = {
             throw new Error('Employee not found');
         }
 
-        console.log(`[AttendanceService] Ending break for employee: ${employeeId}, org: ${employee.organizationId}`);
 
         try {
             // Update employee status back to ACTIVE (Guard: Ensure not deactivated)
@@ -1365,7 +1364,7 @@ const attendanceService = {
                 await prisma.activityLog.create({
                     data: {
                         employeeId,
-                        organizationId: employee.organizationId || 'default-org-id',
+                        organizationId: employee.organizationId,
                         activityType: 'ACTIVE',
                         productivity: 'PRODUCTIVE',
                         duration: 0,

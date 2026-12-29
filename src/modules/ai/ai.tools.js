@@ -263,6 +263,51 @@ const TOOLS = [
         }
     },
     {
+        name: 'get_project_time_and_cost',
+        flag: 'allowPayroll',
+        description: "Approved project hours, billable value, labour cost, gross profit and budget used. Give projectName (or projectId) for one project with its phases and people; give neither for all projects. Only approved time counts; time waiting for approval is shown separately. Default dates: this month so far. Amounts are in the currency field.",
+        parameters: {
+            projectName: { type: 'string', description: 'Project name (any capital or small letters)' },
+            projectId: { type: 'string', description: 'Project id from get_projects_and_tasks' },
+            startDate: { type: 'string', description: 'YYYY-MM-DD, default first day of this month' },
+            endDate: { type: 'string', description: 'YYYY-MM-DD, default today' }
+        },
+        run: async (organizationId, args) => {
+            const timeCost = require('../time-cost/timeCost.service');
+            const query = { from: args.startDate, to: args.endDate };
+            let id = args.projectId;
+            if (!id && args.projectName) {
+                const wanted = String(args.projectName).trim().toLowerCase();
+                const all = await prisma.project.findMany({ where: { organizationId }, select: { id: true, name: true } });
+                const exact = all.filter(p => p.name.trim().toLowerCase() === wanted);
+                const found = exact.length ? exact : all.filter(p => p.name.toLowerCase().includes(wanted));
+                if (!found.length) return { data: { error: 'Project not found' } };
+                if (found.length > 1) return { data: { error: 'More than one project matches. Ask which one.', matches: found.map(p => p.name) } };
+                id = found[0].id;
+            }
+            if (id) {
+                const data = await timeCost.project(organizationId, id, query);
+                return {
+                    data,
+                    chart: {
+                        title: `${data.project.name}: hours by phase`,
+                        unit: 'h',
+                        items: data.phases.map(ph => ({ name: ph.name, value: ph.trackedHours }))
+                    }
+                };
+            }
+            const data = await timeCost.summary(organizationId, query);
+            return {
+                data,
+                chart: {
+                    title: `Project hours (${data.from} to ${data.to})`,
+                    unit: 'h',
+                    items: data.projects.slice(0, 10).map(p => ({ name: p.name, value: p.trackedHours }))
+                }
+            };
+        }
+    },
+    {
         name: 'get_work_locations',
         flag: 'allowLocation',
         description: 'Office or remote work mode and location name of each employee.',

@@ -56,6 +56,7 @@ class TaskDetailsService {
             where: { id: taskId },
             include: {
                 project: { select: { name: true } },
+                phase: { select: { name: true } },
                 employee: { select: { fullName: true } },
                 createdBy: { select: { fullName: true } },
                 subtasks: { orderBy: { createdAt: 'asc' } },
@@ -75,6 +76,7 @@ class TaskDetailsService {
             dueDate: task.dueDate,
             estimatedHours: task.estimatedHours,
             project: task.project?.name || null,
+            phase: task.phase?.name || null,
             assignee: task.employee?.fullName || null,
             createdBy: task.createdBy?.fullName || null,
             subtasks: task.subtasks.map(({ id, title, isDone }) => ({ id, title, isDone })),

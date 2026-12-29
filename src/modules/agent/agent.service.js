@@ -4,6 +4,7 @@ const { uploadImageBuffer } = require('../../utils/imageStorage');
 const { HEARTBEAT_SECONDS } = require('../../utils/resolveAppActivity');
 const { resolveAppActivityForOrg } = require('../../utils/resolveAppActivityForOrg');
 const { onAgentPulse, processStaleAttendanceForEmployee } = require('../../utils/attendanceSession');
+const { recordAgentMinute } = require('../project-time/projectTime.recorder');
 const { upsertAppUsageLog } = require('../../utils/upsertAppUsageLog');
 
 /**
@@ -22,20 +23,28 @@ const registerAgent = async (employeeId, deviceId, systemInfo) => {
         ? JSON.stringify(systemInfo)
         : (systemInfo ? String(systemInfo) : null);
 
-    // Upsert agent: update if exists (linked by employeeId), otherwise create
+    // Admin approval: a brand-new agent starts 'pending'. An existing agent keeps
+    // its status (pending / rejected stay as they are); 'inactive' (employee was
+    // deactivated and came back) returns to 'active' as before.
+    const existing = await prisma.agent.findUnique({
+        where: { employeeId },
+        select: { status: true },
+    });
+    const keepStatus = existing && ['pending', 'rejected'].includes(existing.status);
+
     return await prisma.agent.upsert({
         where: { employeeId },
         update: {
             deviceId,
             systemInfo: formattedSystemInfo,
-            status: 'active',
+            ...(keepStatus ? {} : { status: 'active' }),
             lastSeen: new Date(),
         },
         create: {
             employeeId,
             deviceId,
             systemInfo: formattedSystemInfo,
-            status: 'active', // Auto-approve for seamless setup
+            status: 'pending',
             lastSeen: new Date(),
         },
     });
@@ -139,14 +148,15 @@ const heartbeat = async (deviceId, taskId = null) => {
     const agent = await prisma.agent.update({
         where: { deviceId },
         data: {
-            status: 'active',
+            // A heartbeat must never change an approval decision (pending / rejected).
+            ...(['pending', 'rejected'].includes(existingAgent.status) ? {} : { status: 'active' }),
             lastSeen: new Date(),
         },
     });
 
     if (agent?.employeeId) {
         try {
-            await onAgentPulse(agent.employeeId, existingAgent.employee?.organizationId || 'default-org-id');
+            await onAgentPulse(agent.employeeId);
         } catch (err) {
             console.error('[AgentService] Heartbeat attendance pulse failed:', err.message);
         }
@@ -165,7 +175,7 @@ const logActivity = async (employeeId, data) => {
     // Get employee for organizationId and verify active status
     const employee = await prisma.employee.findUnique({
         where: { id: employeeId },
-        select: { organizationId: true, status: true, teamId: true }
+        select: { organizationId: true, status: true, teamId: true, role: true }
     });
 
     if (!employee) throw new Error('Employee not found');
@@ -176,7 +186,6 @@ const logActivity = async (employeeId, data) => {
         error.statusCode = 403;
         throw error;
     }
-    console.log(`[AgentService] Processing activity for employee: ${employeeId}. Screenshot included: ${!!screenshotUrl}`);
 
     try {
         await onAgentPulse(employeeId, employee.organizationId);
@@ -200,7 +209,6 @@ const logActivity = async (employeeId, data) => {
     const finalProductivity = isViolation ? 'UNPRODUCTIVE' : productivity;
     const finalActivityType = isViolation ? 'ACTIVE' : activityType;
 
-    console.log(`[AgentService:${employeeId}] Logging activities: App=${cleanAppName}, Idle=${idleTime}s, Productivity=${finalProductivity}, Task=${data.taskId || 'None'}, Violation=${isViolation}`);
 
     // Resolve active taskId if not explicitly passed by agent
     let activeTaskId = data.taskId || null;
@@ -229,6 +237,8 @@ const logActivity = async (employeeId, data) => {
                 // Ignore non-UUID or non-existent task IDs safely
             }
         }
+
+        const chosenTaskId = validTaskIdForDb; // the job selected in the agent; below a task may only be guessed
 
         // Auto Project Mapping from Window Title & Agent Metadata (Regex Matching)
         let autoMappedProjectId = data.autoMappedProjectId || null;
@@ -259,21 +269,20 @@ const logActivity = async (employeeId, data) => {
                         break;
                     }
                 }
-
-                // Automatically credit time to project if matched and active
-                if (autoMappedProjectId && finalActivityType === 'ACTIVE') {
-                    await prisma.projectTimeLog.create({
-                        data: {
-                            projectId: autoMappedProjectId,
-                            employeeId,
-                            duration: HEARTBEAT_SECONDS,
-                            type: 'CLOCKED'
-                        }
-                    }).catch(() => {});
-                }
             } catch (projErr) {
                 console.error(`[AgentService:${employeeId}] Auto project mapping error:`, projErr.message);
             }
+        }
+
+        // Project time (used for approval and invoices): no idle, break or blocked-site time
+        if (finalActivityType === 'ACTIVE' && !isViolation && employee.status !== 'BREAK') {
+            await recordAgentMinute({
+                organizationId: employee.organizationId, employeeId, at: timestamp, taskId: chosenTaskId, projectId: autoMappedProjectId,
+                // The project and phase the person chose in the agent (checked again in the recorder)
+                selectedProjectId: typeof data.selectedProjectId === 'string' ? data.selectedProjectId : null,
+                selectedPhaseId: typeof data.selectedPhaseId === 'string' ? data.selectedPhaseId : null,
+                isAdmin: employee.role === 'ADMIN'
+            }).catch((err) => console.error(`[AgentService:${employeeId}] Project time failed:`, err.message));
         }
 
         await prisma.activityLog.create({
@@ -336,7 +345,6 @@ const logActivity = async (employeeId, data) => {
                         fileNamePrefix: `agent_${employeeId}`
                     });
                     finalUrl = uploadResult.imageUrl;
-                    console.log(`[AgentService:${employeeId}] Screenshot stored in ${uploadResult.storage}: ${finalUrl}`);
                 }
             } catch (err) {
                 console.error(`[AgentService:${employeeId}] Failed to store base64 screenshot:`, err.message);
@@ -357,7 +365,6 @@ const logActivity = async (employeeId, data) => {
             });
             screenshotSaved = true;
             finalScreenshotUrl = finalUrl;
-            console.log(`[AgentService:${employeeId}] Screenshot record created in DB (Productivity: ${screenshotProductivity})`);
         } catch (e) { console.error(`[AgentService:${employeeId}] Screenshot log failed:`, e.message); }
         
         // Also update tracking for history with the file URL
@@ -397,7 +404,6 @@ const logActivity = async (employeeId, data) => {
                     source: 'AGENT'
                 }
             });
-            console.log(`[AgentService:${employeeId}] Location log saved: ${lat}, ${lng}`);
         } catch (e) { console.error(`[AgentService:${employeeId}] LocationLog failed:`, e.message); }
 
         try {
@@ -418,7 +424,7 @@ const logActivity = async (employeeId, data) => {
     // 6. Update Agent lastSeen
     try {
         await prisma.agent.updateMany({
-            where: { employeeId },
+            where: { employeeId, status: { notIn: ['pending', 'rejected'] } },
             data: { lastSeen: new Date(), status: 'active' }
         });
     } catch (e) { console.error('Agent update failed:', e.message); }

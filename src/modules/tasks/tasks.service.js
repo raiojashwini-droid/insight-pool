@@ -1,6 +1,8 @@
 const prisma = require('../../config/db');
+const { recordTimer } = require('../project-time/projectTime.recorder');
 const { getIO } = require('../../socket/server');
 const crypto = require('crypto');
+const { secondsByTask } = require('../../utils/trackedTime');
 
 const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
 
@@ -20,6 +22,9 @@ function taskDetailFields({ description, estimatedHours }) {
     }
     return fields;
 }
+
+// What other people may see of an employee (no pay)
+const PERSON = { id: true, fullName: true, email: true, avatar: true, role: true, status: true, teamId: true };
 
 class TasksService {
     /** Which tasks a manager can see: unassigned, their team's, and ones they created */
@@ -59,11 +64,21 @@ class TasksService {
     async assertManagerCanChange(id, managerEmployeeId) {
         const task = await prisma.task.findFirst({
             where: { id, OR: await this.managerScope(managerEmployeeId) },
-            select: { id: true }
+            select: { id: true, employeeId: true }
         });
         if (!task) {
             throw Object.assign(new Error('You can only change tasks of your team or tasks you created'), { statusCode: 403 });
         }
+        return task;
+    }
+
+    /** The phase a task is put in must be a phase of the task's own project */
+    async resolvePhase(phaseId, projectId, organizationId) {
+        if (!phaseId) return null;
+        const phase = await prisma.phase.findFirst({ where: { id: String(phaseId), organizationId }, select: { id: true, projectId: true } });
+        if (!phase) throw badRequest('Phase not found');
+        if (phase.projectId !== projectId) throw badRequest('This phase belongs to another project');
+        return phase.id;
     }
 
     async createTask(data, organizationId, createdById) {
@@ -85,6 +100,7 @@ class TasksService {
         }
         const taskStatus = status || 'BACKLOG';
         const details = taskDetailFields(data);
+        const phaseId = await this.resolvePhase(data.phaseId, projectId, organizationId);
 
         const task = await prisma.task.create({
             data: {
@@ -97,6 +113,7 @@ class TasksService {
                 project: {
                     connect: { id: projectId }
                 },
+                ...(phaseId && { phase: { connect: { id: phaseId } } }),
                 organization: {
                     connect: { id: organizationId }
                 },
@@ -107,8 +124,9 @@ class TasksService {
                 })
             },
             include: {
-                project: true,
-                employee: true,
+                project: { select: { id: true, name: true } },
+                employee: { select: PERSON },
+                phase: { select: { id: true, name: true } },
             }
         });
 
@@ -149,6 +167,7 @@ class TasksService {
                 project: {
                     select: { id: true, name: true }
                 },
+                phase: { select: { id: true, name: true } },
                 employee: {
                     select: {
                         id: true,
@@ -168,47 +187,10 @@ class TasksService {
 
         const taskIds = tasks.map(t => t.id);
 
-        // Aggregate durations in SQL instead of fetching thousands of raw log rows per task
-        const [timeLogAggs, runningTimers, activityLogAggs, projectTimeLogAggs] = await Promise.all([
-            prisma.taskTimeLog.groupBy({
-                by: ['taskId'],
-                where: { taskId: { in: taskIds }, isRunning: false },
-                _sum: { duration: true }
-            }),
-            prisma.taskTimeLog.findMany({
-                where: { taskId: { in: taskIds }, isRunning: true },
-                select: { taskId: true, startTime: true }
-            }),
-            prisma.activityLog.groupBy({
-                by: ['taskId'],
-                where: { taskId: { in: taskIds } },
-                _sum: { duration: true }
-            }),
-            prisma.projectTimeLog.groupBy({
-                by: ['taskId'],
-                where: { taskId: { in: taskIds } },
-                _sum: { duration: true }
-            })
-        ]);
-
-        const timeLogMap = new Map(timeLogAggs.map(a => [a.taskId, a._sum.duration || 0]));
-        const activityLogMap = new Map(activityLogAggs.map(a => [a.taskId, a._sum.duration || 0]));
-        const projectTimeLogMap = new Map(projectTimeLogAggs.map(a => [a.taskId, a._sum.duration || 0]));
-        const runningMap = new Map();
-        const nowMs = Date.now();
-        runningTimers.forEach(rt => {
-            if (rt.startTime) {
-                const secs = Math.max(0, Math.floor((nowMs - new Date(rt.startTime).getTime()) / 1000));
-                runningMap.set(rt.taskId, (runningMap.get(rt.taskId) || 0) + secs);
-            }
-        });
+        const secondsOf = await secondsByTask(taskIds);
 
         return tasks.map(task => {
-            const timeLogsSec = (timeLogMap.get(task.id) || 0) + (runningMap.get(task.id) || 0);
-            const activityLogsSec = activityLogMap.get(task.id) || 0;
-            const projectTimeLogsSec = projectTimeLogMap.get(task.id) || 0;
-
-            const actualSeconds = timeLogsSec + activityLogsSec + projectTimeLogsSec;
+            const actualSeconds = secondsOf.get(task.id) || 0;
 
             // Friendly formatted time display (e.g. "1h 30m", "45m", "0h")
             let timeSpent = '0h';
@@ -261,13 +243,20 @@ class TasksService {
         if (dueDate) updateData.dueDate = new Date(dueDate);
         if (status) updateData.status = status;
         if (employeeId !== undefined) updateData.employeeId = employeeId;
+        // A phase can be set, changed, or cleared (empty); not sending it leaves it as it is
+        if (data.phaseId !== undefined && existingTask) {
+            updateData.phaseId = data.phaseId
+                ? await this.resolvePhase(data.phaseId, existingTask.projectId, existingTask.organizationId)
+                : null;
+        }
 
         const task = await prisma.task.update({
             where: { id },
             data: updateData,
             include: {
-                project: true,
-                employee: true,
+                project: { select: { id: true, name: true } },
+                employee: { select: PERSON },
+                phase: { select: { id: true, name: true } },
             }
         });
 
@@ -349,12 +338,7 @@ class TasksService {
 
     /** Total time already recorded on a task, excluding any running timer */
     async getTrackedSeconds(taskId) {
-        const [timer, activity, project] = await Promise.all([
-            prisma.taskTimeLog.aggregate({ where: { taskId, isRunning: false }, _sum: { duration: true } }),
-            prisma.activityLog.aggregate({ where: { taskId }, _sum: { duration: true } }),
-            prisma.projectTimeLog.aggregate({ where: { taskId }, _sum: { duration: true } })
-        ]);
-        return (timer._sum.duration || 0) + (activity._sum.duration || 0) + (project._sum.duration || 0);
+        return (await secondsByTask([taskId], { running: false })).get(taskId) || 0;
     }
 
     formatDuration(seconds) {
@@ -366,7 +350,8 @@ class TasksService {
 
     async deleteTask(id) {
         // Guard: Prevent deleting task with recorded work history
-        const hasLogs = await prisma.taskTimeLog.count({ where: { taskId: id } });
+        const hasLogs = await prisma.taskTimeLog.count({ where: { taskId: id } })
+            || await prisma.projectTimeEntry.count({ where: { taskId: id } });
         if (hasLogs > 0) {
             const err = new Error('Cannot delete task with recorded work history');
             err.statusCode = 400;
@@ -472,17 +457,7 @@ class TasksService {
                 where: { employeeId, isRunning: true }
             });
 
-            for (const active of existingActive) {
-                const segDuration = Math.max(0, Math.floor((now.getTime() - new Date(active.startTime).getTime()) / 1000));
-                await tx.taskTimeLog.update({
-                    where: { id: active.id },
-                    data: {
-                        isRunning: false,
-                        endTime: now,
-                        duration: segDuration
-                    }
-                });
-            }
+            for (const active of existingActive) await this.closeTimer(active, now, tx);
 
             // Create new active timer
             return await tx.taskTimeLog.create({
@@ -529,6 +504,22 @@ class TasksService {
         return { ...newTimer, priorSeconds: await this.getTrackedSeconds(taskId) };
     }
 
+    /**
+     * Stops one running timer and saves its time as project time, both or neither.
+     * Returns its seconds, or null when it was already stopped (a click and a clock-out at the same moment).
+     */
+    async closeTimer(timer, endTime, client) {
+        if (!client) return prisma.$transaction((tx) => this.closeTimer(timer, endTime, tx));
+        const duration = Math.max(0, Math.floor((endTime.getTime() - new Date(timer.startTime).getTime()) / 1000));
+        const { count } = await client.taskTimeLog.updateMany({
+            where: { id: timer.id, isRunning: true },
+            data: { isRunning: false, endTime, duration }
+        });
+        if (!count) return null;
+        await recordTimer(timer, endTime, client);
+        return duration;
+    }
+
     async stopTimer(taskId, employeeId, organizationId) {
         if (!employeeId) {
             const err = new Error('Employee ID is required to stop a task timer');
@@ -563,33 +554,11 @@ class TasksService {
         }
 
         const now = new Date();
-        const duration = Math.max(0, Math.floor((now.getTime() - new Date(activeTimer.startTime).getTime()) / 1000));
+        const duration = await this.closeTimer(activeTimer, now);
+        if (duration === null) throw badRequest('This timer is already stopped');
+        const stopped = { ...activeTimer, isRunning: false, endTime: now, duration };
 
-        const stopped = await prisma.taskTimeLog.update({
-            where: { id: activeTimer.id },
-            data: {
-                isRunning: false,
-                endTime: now,
-                duration
-            },
-            include: {
-                task: {
-                    select: {
-                        id: true,
-                        name: true,
-                        projectId: true,
-                        project: { select: { id: true, name: true } }
-                    }
-                }
-            }
-        });
-
-        // Calculate task total tracked seconds on demand
-        const totalAgg = await prisma.taskTimeLog.aggregate({
-            where: { taskId: activeTimer.taskId, isRunning: false },
-            _sum: { duration: true }
-        });
-        const totalTrackedSeconds = totalAgg._sum.duration || 0;
+        const totalTrackedSeconds = await this.getTrackedSeconds(activeTimer.taskId);
 
         // Emit real-time event
         const io = getIO();
@@ -714,16 +683,9 @@ class TasksService {
         const now = new Date(endTime);
         const stoppedList = [];
         for (const timer of activeTimers) {
-            const duration = Math.max(0, Math.floor((now.getTime() - new Date(timer.startTime).getTime()) / 1000));
-            const updated = await prisma.taskTimeLog.update({
-                where: { id: timer.id },
-                data: {
-                    isRunning: false,
-                    endTime: now,
-                    duration
-                }
-            });
-            stoppedList.push(updated);
+            const duration = await this.closeTimer(timer, now);
+            if (duration === null) continue;
+            stoppedList.push({ ...timer, isRunning: false, endTime: now, duration });
 
             // Emit real-time event
             const io = getIO();
@@ -758,6 +720,8 @@ class TasksService {
                     title: task.name,
                     project: task.project?.name || 'General',
                     projectId: task.projectId,
+                    phaseId: task.phaseId || null,
+                    phaseName: task.phase?.name || null,
                     priority: task.priority,
                     assignee: task.employee ? task.employee.fullName : 'Unassigned',
                     assigneeId: task.employeeId,

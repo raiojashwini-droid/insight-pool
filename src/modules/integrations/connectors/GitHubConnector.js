@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { safeEqual, hmacHex } = require('../../../utils/webhookAuth');
 const crypto = require('crypto');
 const BaseConnector = require('./BaseConnector');
 const prisma = require('../../../config/db');
@@ -68,12 +69,14 @@ class GitHubConnector extends BaseConnector {
     }
 
     validateWebhookSignature(req, secret) {
-        if (!secret) return true;
+        const resolvedSecret = secret || process.env.GITHUB_WEBHOOK_SECRET;
+        if (!resolvedSecret) {
+            this.log('warn', 'No GitHub webhook secret configured; webhook refused');
+            return false;
+        }
         const signature = req.headers['x-hub-signature-256'];
         if (!signature) return false;
-        const hmac = crypto.createHmac('sha256', secret);
-        const digest = 'sha256=' + hmac.update(JSON.stringify(req.body)).digest('hex');
-        return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(digest));
+        return safeEqual(signature, 'sha256=' + hmacHex(resolvedSecret, req));
     }
 
     async handleWebhook(payload = {}, headers = {}) {

@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const bcrypt = require('bcrypt');
 const prisma = require('../../config/db');
+const { ownProjects } = require('../project-time/projectTime.service');
 const { getIO, updateSessionStatus } = require('../../socket/server');
 const { getOrganizationId } = require('../../utils/orgId');
 
@@ -64,7 +65,6 @@ const register = async (req, res) => {
                 return errorResponse(res, 'No account found for this email. Ask your administrator for an invitation.', 401);
             }
 
-            console.log(`Creating user record for employee: ${existingEmployee.fullName}`);
             // Create User linked to the employee
             const hashedPassword = await bcrypt.hash(password, 10);
             user = await prisma.user.create({
@@ -150,7 +150,6 @@ const register = async (req, res) => {
             if (previousOwner && previousOwner.organizationId !== newOwner?.organizationId) {
                 return errorResponse(res, 'This device is already registered to another account.', 403);
             }
-            console.log(`Removing old agent record for device: ${effectiveDeviceId} (previously employee: ${existingDeviceAgent.employeeId})`);
             await prisma.agent.delete({ where: { deviceId: effectiveDeviceId } });
         }
 
@@ -161,9 +160,30 @@ const register = async (req, res) => {
 
         const agent = await agentService.registerAgent(targetEmployeeId, effectiveDeviceId, formattedSystemInfo);
 
-        const agentToken = signAgentToken(targetEmployeeId, effectiveDeviceId);
+        const agentToken = signAgentToken(targetEmployeeId, effectiveDeviceId, { renews: req.body.renewsToken === true });
 
-        return successResponse(res, { agent, token: agentToken }, 'Agent registration received and approved');
+        // Tell admins a new agent is waiting for approval
+        if (agent.status === 'pending') {
+            try {
+                const io = getIO();
+                const emp = await prisma.employee.findUnique({
+                    where: { id: targetEmployeeId },
+                    select: { organizationId: true, fullName: true }
+                });
+                if (io && emp) {
+                    io.to(`org_${emp.organizationId}`).emit('agent:pending', {
+                        agentId: agent.id,
+                        employeeId: targetEmployeeId,
+                        employeeName: emp.fullName
+                    });
+                }
+            } catch (e) { console.error('agent:pending emit failed:', e.message); }
+        }
+
+        const msg = agent.status === 'pending'
+            ? 'Agent registration received. Waiting for admin approval'
+            : 'Agent registered';
+        return successResponse(res, { agent, token: agentToken }, msg);
     } catch (error) {
         console.error('Agent register error:', error);
         return errorResponse(res, error.message || 'Failed to register agent', 500);
@@ -351,7 +371,8 @@ const getHealth = async (req, res) => {
     return successResponse(res, { status: 'healthy' }, 'Agent health checked successfully');
 };
 
-const GITHUB_AGENT_DOWNLOAD_URL = 'https://raw.githubusercontent.com/ashilata62/employee-monitoring/main/employee-monitoirng-backend/public/agent/EMS-Tracker-latest.exe';
+// Newest installer in our own download repository. "latest" always points to the last release, so this link stays the same.
+const GITHUB_AGENT_DOWNLOAD_URL = 'https://github.com/Anant0204/emp-agent-download/releases/latest/download/EMS-Tracker-latest.exe';
 
 const downloadAgent = async (req, res) => {
     try {
@@ -363,7 +384,7 @@ const downloadAgent = async (req, res) => {
             return res.download(targetPath, 'EMS-Tracker-latest.exe');
         }
 
-        // If executable not present in local container disk, redirect to GitHub global CDN
+        // If executable not present in local container disk, redirect to the GitHub release
         return res.redirect(GITHUB_AGENT_DOWNLOAD_URL);
     } catch (error) {
         console.error('Agent download error:', error);
@@ -396,6 +417,12 @@ const listAgents = async (req, res) => {
         console.error('List agents error:', error);
         return errorResponse(res, error.message || 'Failed to list agents', 500);
     }
+};
+
+/** A fresh token for a signed-in agent; an expired or revoked token is refused before this (401) */
+const renewToken = async (req, res) => {
+    if (req.user.role !== 'AGENT') return errorResponse(res, 'Only the desktop agent can renew its token', 403);
+    return successResponse(res, { token: signAgentToken(req.user.employeeId, req.user.deviceId) }, 'Token renewed');
 };
 
 const checkDevice = async (req, res) => {
@@ -441,15 +468,20 @@ const updateStatus = async (req, res) => {
         if (status === 'active') {
             const io = getIO();
             if (io) {
-                console.log(`Emitting agent:approved for employee: ${agent.employeeId}`);
                 io.to(`employee_${agent.employeeId}`).emit('agent:approved');
 
                 // Also notify dashboard
-                io.to(`org_${agent.organizationId || 'default'}`).emit('employee:status', {
+                io.to(`org_${req.user.organizationId}`).emit('employee:status', {
                     employeeId: agent.employeeId,
                     status: 'online'
                 });
             }
+        }
+
+        // If rejected / revoked, tell the agent right away
+        if (status === 'rejected') {
+            const io = getIO();
+            if (io) io.to(`employee_${agent.employeeId}`).emit('agent:rejected');
         }
 
         res.status(200).json({ success: true, data: agent });
@@ -759,7 +791,6 @@ const handleIdleActivity = async (req, res) => {
                 }
             }
 
-            console.log(`[AgentController] IDLE event recorded for ${employee.fullName} (${parsedIdleDuration}s). Alert email sent: ${emailResult?.sent ? 'Yes' : 'Simulated'}`);
         } else if (status === 'RESUMED' || status === 'ACTIVE') {
             // Employee resumed activity: genuine mouse/keyboard input detected
             const openSession = await prisma.idleSession.findFirst({
@@ -821,9 +852,7 @@ const handleIdleActivity = async (req, res) => {
                 });
             }
 
-            console.log(`[AgentController] RESUMED activity event recorded for ${employee.fullName} after ${finalDuration}s idle. Status: ACTIVE.`);
         } else if (status === 'AUTO_CLOCKED_OUT') {
-            console.log(`[AgentController] AUTO_CLOCKED_OUT received for ${employee.fullName} (${employeeId}).`);
             try {
                 const attendanceService = require('../attendance/attendance.service');
                 await attendanceService.clockOut(employeeId);
@@ -903,6 +932,12 @@ const handleIdleResponse = async (req, res) => {
                 where: { id: employeeId },
                 data: { status: 'BREAK' }
             });
+            // Break time is not work: stop the task timer, as the Break button does
+            try {
+                await require('../tasks/tasks.service').stopActiveTimerForEmployee(employeeId, now);
+            } catch (e) {
+                console.error('[AgentController] Stopping the task timer on break failed:', e.message);
+            }
             if (typeof updateSessionStatus === 'function') {
                 updateSessionStatus(employeeId, 'BREAK');
             }
@@ -1137,17 +1172,20 @@ const getAgentProjects = async (req, res) => {
 
         const employee = await prisma.employee.findUnique({
             where: { id: employeeId },
-            select: { organizationId: true }
+            select: { organizationId: true, role: true }
         });
 
         if (!employee) return errorResponse(res, 'Employee not found', 404);
 
+        // Admin sees every project; others only the projects they may put time on (same rule as Project Time)
         const projects = await prisma.project.findMany({
-            where: { organizationId: employee.organizationId },
+            where: { organizationId: employee.organizationId, ...(employee.role === 'ADMIN' ? {} : ownProjects(employeeId)) },
+            orderBy: { name: 'asc' },
             select: {
                 id: true,
                 name: true,
                 description: true,
+                phases: { orderBy: { sortOrder: 'asc' }, select: { id: true, name: true } },
                 tasks: {
                     select: { id: true, name: true, status: true }
                 }
@@ -1158,6 +1196,7 @@ const getAgentProjects = async (req, res) => {
             id: p.id,
             name: p.name,
             regexPattern: `\\b${p.name.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&')}\\b`,
+            phases: p.phases,
             tasks: p.tasks
         }));
 
@@ -1185,6 +1224,7 @@ module.exports = {
     updateStatus,
     update,
     remove,
+    renewToken,
     checkDevice,
     stopTracking
 };

@@ -2,6 +2,7 @@ const prisma = require('../../config/db');
 const { resolveEmployeePresence } = require('../../utils/presenceStatus');
 const { formatMoney } = require('../../utils/money');
 const { getOrgCurrency } = require('../../utils/orgCurrency');
+const { projectTotals } = require('../../utils/trackedTime');
 
 const activityService = {
     createActivityLog: async (data) => {
@@ -857,15 +858,9 @@ const activityService = {
                         }
                     }
                 },
-                timeLogs: true,
                 tasks: {
                     include: {
                         timeLogs: true,
-                        activityLogs: {
-                            where: { organizationId },
-                            select: { duration: true }
-                        },
-                        project_time_logs: true,
                         employee: {
                             select: { id: true, fullName: true, role: true, hourlyRate: true }
                         }
@@ -876,58 +871,17 @@ const activityService = {
 
         let totalOrgProjectSecs = 0;
         let totalOrgCost = 0;
+        const totals = await projectTotals(projects);
 
         const projectsList = projects.map((p) => {
-            let projSecs = 0;
+            const projSecs = totals.get(p.id).totalSeconds;
 
-            // 1. Direct project time logs
-            (p.timeLogs || []).forEach(ptl => {
-                projSecs += (ptl.duration || 0);
-            });
-
-            // 2. Tasks time logs & activity logs
-            (p.tasks || []).forEach(t => {
-                (t.timeLogs || []).forEach(tl => {
-                    if (tl.isRunning && tl.startTime) {
-                        projSecs += Math.max(0, Math.floor((Date.now() - new Date(tl.startTime).getTime()) / 1000));
-                    } else {
-                        projSecs += (tl.duration || 0);
-                    }
-                });
-                (t.activityLogs || []).forEach(al => {
-                    projSecs += (al.duration || 0);
-                });
-                (t.project_time_logs || []).forEach(ptl => {
-                    projSecs += (ptl.duration || 0);
-                });
-            });
-
-            // 3. Unique assignees for this project
+            // Unique assignees for this project
             const allAssigneeIds = new Set([
                 ...p.assignments.map(a => a.employeeId),
                 ...p.tasks.map(t => t.employeeId).filter(Boolean)
             ]);
             const employeesCount = allAssigneeIds.size > 0 ? allAssigneeIds.size : (p.assignments.length || 1);
-
-            // 4. Dynamic fallback: If project has no direct time logs yet,
-            // attribute tracked work time from assigned employees who logged attendance/activity
-            if (projSecs === 0 && allAssigneeIds.size > 0) {
-                employees.forEach(emp => {
-                    if (allAssigneeIds.has(emp.id)) {
-                        const empAttSecs = (emp.attendance || []).reduce((sum, att) => {
-                            let dur = att.duration || 0;
-                            if (!dur && att.clockIn && !att.clockOut) {
-                                dur = Math.max(0, Math.floor((Date.now() - new Date(att.clockIn).getTime()) / 1000));
-                            } else if (!dur && att.clockIn && att.clockOut) {
-                                dur = Math.max(0, Math.floor((new Date(att.clockOut).getTime() - new Date(att.clockIn).getTime()) / 1000));
-                            }
-                            return sum + dur;
-                        }, 0);
-                        const empActSecs = logs.filter(l => l.employeeId === emp.id).reduce((sum, l) => sum + (l.duration || 0), 0);
-                        projSecs += Math.max(empAttSecs, empActSecs);
-                    }
-                });
-            }
 
             totalOrgProjectSecs += projSecs;
 
@@ -936,9 +890,9 @@ const activityService = {
             const mins = Math.floor((projSecs % 3600) / 60);
             const hoursFormatted = `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')} h`;
 
-            // Project bill rate is per day (8 tracked hours = 1 day). No rate set = no cost.
+            // Project bill rate is per hour. No rate set = no cost.
             const rate = p.billableRate > 0 ? p.billableRate : 0;
-            const costVal = (hours / 8) * rate;
+            const costVal = hours * rate;
             totalOrgCost += costVal;
             const costFormatted = formatMoney(costVal, currency);
 
@@ -965,8 +919,13 @@ const activityService = {
             totalEmployees: employees.length,
             employeeTimelines,
             hourlyDistribution,
-            // Organization-wide project costs are for admins and managers only
-            projectsSummary: requester?.role === 'EMPLOYEE' ? { totalBillableCost: null, projectsList: [] } : projectsSummary
+            // Project amounts are for admins only; a manager gets the hours without them, an employee gets nothing
+            projectsSummary: requester?.role === 'ADMIN'
+                ? projectsSummary
+                : {
+                    totalBillableCost: null,
+                    projectsList: requester?.role === 'MANAGER' ? projectsList.map(({ costFormatted, ...rest }) => rest) : []
+                }
         };
     }
 };

@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { safeEqual, hmacHex } = require('../../../utils/webhookAuth');
 const BaseConnector = require('./BaseConnector');
 const prisma = require('../../../config/db');
 
@@ -143,9 +144,12 @@ class GitLabConnector extends BaseConnector {
      * Validate incoming GitLab Webhook Secret Token
      */
     validateWebhookSignature(req, secret) {
-        const receivedToken = req.headers['x-gitlab-token'];
-        if (!secret) return true; // If no secret configured, allow with warning
-        return receivedToken === secret;
+        const resolvedSecret = secret || process.env.GITLAB_WEBHOOK_SECRET;
+        if (!resolvedSecret) {
+            this.log('warn', 'No GitLab webhook secret configured; webhook refused');
+            return false;
+        }
+        return safeEqual(req.headers['x-gitlab-token'], resolvedSecret);
     }
 
     /**

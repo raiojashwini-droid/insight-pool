@@ -55,6 +55,12 @@ module.exports = {
         return successResponse(res, await salaryService.finalizePayslip(organizationId, parsed.data.employeeId, parsed.data.month, await adminOf(req)), 'Payslip finalized');
     }),
 
+    finalizeAll: run(async (req, res, organizationId) => {
+        const month = monthSchema.safeParse(req.body && req.body.month);
+        if (!month.success) return errorResponse(res, formatZodError(month.error), 400);
+        return successResponse(res, await salaryService.finalizeAll(organizationId, month.data, await adminOf(req)), 'Payslips finalized');
+    }),
+
     reopenPayslip: run(async (req, res, organizationId) => {
         const parsed = finalizeSchema.safeParse(req.body);
         if (!parsed.success) return errorResponse(res, formatZodError(parsed.error), 400);

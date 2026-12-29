@@ -25,6 +25,8 @@ const FIELDS = {
     projectId: 'project',
     autoMappedProjectId: 'project',
     taskId: 'task',
+    phaseId: 'phase',
+    templateId: 'phaseTemplate',
     organizationId: 'organization',
     orgId: 'organization'
 };
@@ -42,6 +44,9 @@ const LOADERS = {
     team: byOrg('team'),
     project: byOrg('project'),
     task: byOrg('task'),
+    phase: byOrg('phase'),
+    phaseTemplate: byOrg('phaseTemplate'),
+    projectTime: byOrg('projectTimeEntry', { employeeId: true }),
     goal: byOrg('goal'),
     alertRule: byOrg('alertRule'),
     productivityTag: byOrg('productivityTag'),

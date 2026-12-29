@@ -1,5 +1,8 @@
 const prisma = require('../../config/db');
 const { getIO } = require('../../socket/server');
+const { projectTotals } = require('../../utils/trackedTime');
+const { projectStats } = require('../../utils/projectStats');
+const { applyTemplateWith, recordNewTasks, cleanProjectPhases, createPhasesWith } = require('../phases/phases.service');
 
 const PROJECT_STATUSES = ['PLANNED', 'ACTIVE', 'ON_HOLD', 'COMPLETED'];
 const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
@@ -64,8 +67,10 @@ class ProjectsService {
     async createProject(data, organizationId) {
         const { name, billRate, employeeIds } = data;
         const details = await projectDetails(data, organizationId);
+        let templateTasks = [];
+        const phaseRows = cleanProjectPhases(data.phases);
 
-        return await prisma.$transaction(async (tx) => {
+        const created = await prisma.$transaction(async (tx) => {
             let assignedNames = [];
             if (employeeIds && employeeIds.length > 0) {
                 const emps = await tx.employee.findMany({
@@ -97,6 +102,21 @@ class ProjectsService {
                 });
             }
 
+            // A template gives the project its phases (and their first tasks), saved together with the project
+            let templatePhases = [];
+            if (data.templateId) {
+                const applied = await applyTemplateWith(tx, organizationId, project.id, String(data.templateId));
+                templatePhases = applied.phases;
+                templateTasks = applied.tasks;
+            }
+
+            // Phases (and their tasks) typed in the New Project form are saved together with the project
+            if (phaseRows.length) {
+                const made = await createPhasesWith(tx, organizationId, project.id, phaseRows);
+                templatePhases = [...templatePhases, ...made.phases];
+                templateTasks = [...templateTasks, ...made.tasks];
+            }
+
             const result = {
                 id: project.id,
                 projectName: project.name,
@@ -104,7 +124,8 @@ class ProjectsService {
                 assignedEmployeeIds: employeeIds || [],
                 assignedEmployees: assignedNames,
                 assignedTo: project.assignedTo,
-                tasks: 0,
+                phases: templatePhases,
+                tasks: templateTasks.length,
                 totalTime: '00:00',
                 clockedTime: '00:00',
                 manualTime: '00:00',
@@ -121,6 +142,9 @@ class ProjectsService {
 
             return result;
         });
+
+        if (templateTasks.length) await recordNewTasks(organizationId, templateTasks);
+        return created;
     }
 
     async getProjects(organizationId, filter = {}) {
@@ -148,6 +172,7 @@ class ProjectsService {
             where,
             include: {
                 manager: { select: { fullName: true } },
+                phases: { orderBy: { sortOrder: 'asc' } },
                 assignments: {
                     include: {
                         employee: true,
@@ -165,7 +190,6 @@ class ProjectsService {
                         timeLogs: true
                     }
                 },
-                timeLogs: true,
                 _count: {
                     select: { tasks: true }
                 }
@@ -173,30 +197,21 @@ class ProjectsService {
         });
 
         const viewer = filter.viewerEmployeeId;
+        const visible = projects.map(fullProject => (viewer
+            ? {
+                ...fullProject,
+                tasks: (fullProject.tasks || []).filter(t => t.employeeId === viewer),
+                _count: undefined
+            }
+            : fullProject));
+        const [totals, stats] = await Promise.all([
+            projectTotals(visible, { employeeId: viewer }),
+            projectStats(visible, { employeeId: viewer })
+        ]);
 
-        return projects.map(fullProject => {
-            const project = viewer
-                ? {
-                    ...fullProject,
-                    tasks: (fullProject.tasks || []).filter(t => t.employeeId === viewer),
-                    timeLogs: (fullProject.timeLogs || []).filter(log => log.employeeId === viewer),
-                    _count: undefined
-                }
-                : fullProject;
-            const projectTimeLogsSec = (project.timeLogs || []).reduce((acc, log) => acc + (log.duration || 0), 0);
-            const taskTimeLogsSec = (project.tasks || []).reduce((acc, t) => {
-                const logsSec = (t.timeLogs || []).reduce((sum, tl) => sum + (tl.duration || 0), 0);
-                return acc + logsSec;
-            }, 0);
-            const totalSeconds = projectTimeLogsSec + taskTimeLogsSec;
-            const clockedSeconds = (project.timeLogs || [])
-                .filter(log => log.type === 'CLOCKED')
-                .reduce((acc, log) => acc + (log.duration || 0), 0) + taskTimeLogsSec;
-            const manualSeconds = (project.timeLogs || [])
-                .filter(log => log.type === 'MANUAL')
-                .reduce((acc, log) => acc + (log.duration || 0), 0);
-
-            const totalHours = totalSeconds / 3600;
+        return projects.map((fullProject, index) => {
+            const project = visible[index];
+            const { totalSeconds, clockedSeconds, manualSeconds } = totals.get(project.id);
 
             // Combine both project assignments and task assignees
             const allAssigneeIds = new Set([
@@ -223,6 +238,7 @@ class ProjectsService {
                 assignees: allAssigneeIds.size || (project.assignments.length > 0 ? project.assignments.length : 1),
                 assignedEmployeeIds: Array.from(allAssigneeIds),
                 assignedEmployees: uniqueAssigneeNames,
+                phases: project.phases || [],
                 assignedTo: project.assignedTo || (uniqueAssigneeNames.length > 0 ? uniqueAssigneeNames.join(', ') : null),
                 leadStakeholder: uniqueAssigneeNames[0] || 'Unassigned',
                 tasks: totalTasks,
@@ -238,6 +254,7 @@ class ProjectsService {
                 billRate: project.billableRate || 0,
                 billableRate: project.billableRate || 0,
                 totalCosts: (project.budget ?? 0).toFixed(2),
+                ...stats.get(project.id),
                 description: project.description,
                 ...detailFields(project),
             };
@@ -272,28 +289,6 @@ class ProjectsService {
                 employeeId,
             })),
             skipDuplicates: true,
-        });
-    }
-
-    async logTime(data) {
-        const { projectId, employeeId, duration, type } = data;
-
-        const emp = await prisma.employee.findUnique({ where: { id: employeeId }, select: { status: true } });
-        if (!emp) throw new Error('Employee not found');
-        if (emp.status === 'DEACTIVATED') {
-            const err = new Error('Cannot log time for a deactivated employee');
-            err.code = 'ACCOUNT_DEACTIVATED';
-            err.statusCode = 403;
-            throw err;
-        }
-
-        return await prisma.projectTimeLog.create({
-            data: {
-                projectId,
-                employeeId,
-                duration: parseInt(duration),
-                type: type || 'CLOCKED',
-            },
         });
     }
 
@@ -352,6 +347,7 @@ class ProjectsService {
                 where: { id },
                 include: {
                     manager: { select: { fullName: true } },
+                    phases: { orderBy: { sortOrder: 'asc' } },
                     assignments: { include: { employee: true } },
                     tasks: {
                         include: {
@@ -361,21 +357,15 @@ class ProjectsService {
                                     fullName: true,
                                     avatar: true
                                 }
-                            }
+                            },
+                            timeLogs: true
                         }
                     },
-                    timeLogs: true,
                     _count: { select: { tasks: true } }
                 }
             });
 
-            const totalSeconds = fullProject.timeLogs.reduce((acc, log) => acc + log.duration, 0);
-            const clockedSeconds = fullProject.timeLogs
-                .filter(log => log.type === 'CLOCKED')
-                .reduce((acc, log) => acc + log.duration, 0);
-            const manualSeconds = fullProject.timeLogs
-                .filter(log => log.type === 'MANUAL')
-                .reduce((acc, log) => acc + log.duration, 0);
+            const { totalSeconds, clockedSeconds, manualSeconds } = (await projectTotals([fullProject], { client: tx })).get(fullProject.id);
 
             const taskAssigneeIds = new Set(fullProject.tasks.map(t => t.employeeId).filter(id => !!id));
 
@@ -386,6 +376,7 @@ class ProjectsService {
                 assignedEmployeeIds: fullProject.assignments.map(a => a.employeeId), // For frontend use
                 assignedEmployees: fullProject.assignments.map(a => a.employee?.fullName).filter(Boolean),
                 assignedTo: fullProject.assignedTo || null,
+                phases: fullProject.phases || [],
                 tasks: fullProject._count.tasks,
                 tasksData: fullProject.tasks,
                 totalTime: this.formatDuration(totalSeconds),
@@ -393,6 +384,7 @@ class ProjectsService {
                 manualTime: this.formatDuration(manualSeconds),
                 billRate: fullProject.billableRate,
                 totalCosts: (fullProject.budget ?? 0).toFixed(2),
+                ...(await projectStats([fullProject], { client: tx })).get(fullProject.id),
                 description: fullProject.description,
                 ...detailFields(fullProject),
             };
@@ -412,6 +404,7 @@ class ProjectsService {
             // Recorded work must never be erased by deleting a project
             const recorded = await Promise.all([
                 tx.projectTimeLog.count({ where: { projectId: id } }),
+                tx.projectTimeEntry.count({ where: { projectId: id } }),
                 tx.taskTimeLog.count({ where: { task: { projectId: id } } }),
                 tx.activityLog.count({ where: { task: { projectId: id } } })
             ]);

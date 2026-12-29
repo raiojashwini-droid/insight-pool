@@ -1,6 +1,7 @@
 const bcrypt = require('bcrypt');
 const prisma = require('../../config/db');
 const { generateToken } = require('../../utils/jwt');
+const tokenRevocation = require('../../utils/tokenRevocation');
 
 /**
  * Register a new user and employee
@@ -57,23 +58,15 @@ const register = async (userData) => {
  */
 const login = async (email, password) => {
     const normalizedEmail = (email || '').trim().toLowerCase();
-    console.log('[Auth] Login attempt for:', normalizedEmail);
 
+    // Only the exact email signs in: no other address opens someone else's account
     const user = await prisma.user.findFirst({
-        where: {
-            OR: [
-                { email: normalizedEmail },
-                ...(normalizedEmail === 'demo@gmail.com' ? [{ email: 'demo1@gmail.com' }] : []),
-                ...(normalizedEmail === 'demo1@gmail.com' ? [{ email: 'demo@gmail.com' }] : []),
-                ...(normalizedEmail === 'employee@example.com' || normalizedEmail === 'employee@gmail.com' ? [{ email: 'demo1@gmail.com' }] : []),
-                ...(normalizedEmail === 'manager@gmail.com' ? [{ email: 'manager@example.com' }] : [])
-            ]
-        },
+        where: { email: normalizedEmail },
         include: { employee: true },
     });
 
     if (!user) {
-        console.warn(`[Auth] User not found for email: ${normalizedEmail}`);
+        console.warn('[Auth] Sign-in refused: unknown email');
         const err = new Error('Invalid email or password');
         err.statusCode = 401;
         throw err;
@@ -105,10 +98,20 @@ const login = async (email, password) => {
             status: 'Denied',
             metadata: { reason: 'Invalid password' }
         });
-        console.warn(`[Auth] Password mismatch for: ${normalizedEmail}`);
+        console.warn('[Auth] Sign-in refused: wrong password');
         const err = new Error('Invalid email or password');
         err.statusCode = 401;
         throw err;
+    }
+
+    // Every account belongs to a company through its employee record
+    if (!user.employee) {
+        const employee = await prisma.employee.findFirst({ where: { email: normalizedEmail }, select: { id: true } });
+        if (!employee) {
+            const err = new Error('Your account is not linked to a company. Please contact your administrator.');
+            err.statusCode = 403;
+            throw err;
+        }
     }
 
     const token = generateToken({
@@ -379,7 +382,7 @@ const updateProfile = async (userId, data) => {
  * Change user password
  */
 const changePassword = async (userId, currentPassword, newPassword) => {
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const user = await prisma.user.findUnique({ where: { id: userId }, include: { employee: true } });
     if (!user) throw new Error('User not found');
 
     const isMatch = await bcrypt.compare(currentPassword, user.password);
@@ -390,6 +393,16 @@ const changePassword = async (userId, currentPassword, newPassword) => {
         where: { id: userId },
         data: { password: hashedPassword }
     });
+
+    // Every token made before now stops working, on all devices. The person gets a new one for this device.
+    const moment = new Date();
+    await tokenRevocation.revokeAllBefore(userId, moment);
+    return generateToken({
+        userId: user.id,
+        role: user.role,
+        employeeId: user.employeeId,
+        organizationId: user.employee?.organizationId
+    });
 };
 
 /**
@@ -399,7 +412,6 @@ const forgotPassword = async (email) => {
     const user = await prisma.user.findUnique({ where: { email } });
     if (!user) return; // Silent return for security
 
-    console.log(`[ForgotPassword] Mock reset link generated for ${email}`);
 };
 
 /**

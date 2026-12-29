@@ -2,6 +2,32 @@ const { getOrganizationId } = require('../../utils/orgId');
 const projectsService = require('./projects.service');
 const prisma = require('../../config/db');
 const { successResponse, errorResponse } = require('../../utils/response');
+const { outsideTeam, assertOwnTeam } = require('../../utils/managerTeam');
+
+const OWN_TEAM_ONLY = 'You can only add people of your own team to a project. Ask an administrator to add others.';
+
+// The bill rate, the budget and the cost of a project are for admins only: nobody else receives them or can set them
+const MONEY_FIELDS = ['billRate', 'billableRate', 'budget', 'totalCosts', 'labourCost', 'budgetUsed', 'costMissing'];
+const seesMoney = (req) => String(req.user?.role).toUpperCase() === 'ADMIN';
+const withoutMoney = (data) => Object.fromEntries(Object.entries(data || {}).filter(([key]) => !MONEY_FIELDS.includes(key)));
+
+/**
+ * The people a manager may save on an existing project: they add and remove their own team only,
+ * people of other teams who are already on the project stay.
+ */
+const peopleForManager = async (user, projectId, employeeIds) => {
+    if (user.role !== 'MANAGER' || !Array.isArray(employeeIds)) return employeeIds;
+    const [assignments, tasks] = await Promise.all([
+        prisma.projectAssignment.findMany({ where: { projectId }, select: { employeeId: true } }),
+        prisma.task.findMany({ where: { projectId, employeeId: { not: null } }, select: { employeeId: true } })
+    ]);
+    const assigned = assignments.map(a => a.employeeId);
+    const others = await outsideTeam(user.employeeId, [...employeeIds, ...assigned]);
+    // The form also sends back people who only have a task on the project
+    const known = new Set([...assigned, ...tasks.map(t => t.employeeId)]);
+    if (others.some(id => !known.has(id))) throw Object.assign(new Error(OWN_TEAM_ONLY), { statusCode: 403 });
+    return [...new Set([...employeeIds, ...assigned.filter(id => others.includes(id))])];
+};
 
 class ProjectsController {
     async createProject(req, res, next) {
@@ -12,8 +38,9 @@ class ProjectsController {
                 return errorResponse(res, 'Organization ID is required', 400);
             }
 
-            const project = await projectsService.createProject(req.body, organizationId);
-            return successResponse(res, project, 'Project created successfully', 201);
+            await assertOwnTeam(req.user, req.body.employeeIds, OWN_TEAM_ONLY);
+            const project = await projectsService.createProject(seesMoney(req) ? req.body : withoutMoney(req.body), organizationId);
+            return successResponse(res, seesMoney(req) ? project : withoutMoney(project), 'Project created successfully', 201);
         } catch (error) {
             next(error);
         }
@@ -53,16 +80,15 @@ class ProjectsController {
                 filter.employeeId = effectiveEmployeeId;
             }
 
-            console.log(`[ProjectsController.getProjects] userRole: ${role}, effectiveEmployeeId: ${effectiveEmployeeId}, org: ${organizationId}`);
 
-            // Employees get no money fields and only their own tasks and time
+            // Employees get only their own tasks and time
             if (isEmployeeRole) {
                 if (!effectiveEmployeeId) return successResponse(res, [], 'Projects fetched successfully');
                 filter.viewerEmployeeId = effectiveEmployeeId;
             }
 
             const projects = await projectsService.getProjects(organizationId, filter);
-            return successResponse(res, projects, 'Projects fetched successfully');
+            return successResponse(res, seesMoney(req) ? projects : projects.map(withoutMoney), 'Projects fetched successfully');
         } catch (error) {
             next(error);
         }
@@ -71,17 +97,9 @@ class ProjectsController {
     async assignEmployees(req, res, next) {
         try {
             const { projectId, employeeIds } = req.body;
+            await assertOwnTeam(req.user, employeeIds, OWN_TEAM_ONLY);
             const result = await projectsService.assignEmployees(projectId, employeeIds);
             return successResponse(res, result, 'Employees assigned successfully');
-        } catch (error) {
-            next(error);
-        }
-    }
-
-    async logTime(req, res, next) {
-        try {
-            const log = await projectsService.logTime(req.body);
-            return successResponse(res, log, 'Time logged successfully', 201);
         } catch (error) {
             next(error);
         }
@@ -90,8 +108,10 @@ class ProjectsController {
     async updateProject(req, res, next) {
         try {
             const { id } = req.params;
-            const project = await projectsService.updateProject(id, req.body);
-            return successResponse(res, project, 'Project updated successfully');
+            // Without the money fields the service keeps the saved rate and budget
+            const employeeIds = await peopleForManager(req.user, id, req.body.employeeIds);
+            const project = await projectsService.updateProject(id, { ...(seesMoney(req) ? req.body : withoutMoney(req.body)), employeeIds });
+            return successResponse(res, seesMoney(req) ? project : withoutMoney(project), 'Project updated successfully');
         } catch (error) {
             next(error);
         }

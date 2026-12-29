@@ -626,8 +626,7 @@ const attendanceController = {
                 return errorResponse(res, 'Work session required: You must be linked to an employee profile to take a break', 400);
             }
             
-            const organizationId = await getOrganizationId(req);
-            const log = await attendanceService.startBreak(employeeId, organizationId);
+            const log = await attendanceService.startBreak(employeeId);
             return successResponse(res, log, 'Break started successfully');
         } catch (error) {
             const status = error.statusCode || 400;

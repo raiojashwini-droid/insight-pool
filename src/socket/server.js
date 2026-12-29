@@ -4,6 +4,7 @@ const { resolveAgentToken } = require('../utils/agentToken');
 const { signUploadUrls } = require('../utils/signedUploads');
 const prisma = require('../config/db');
 const logger = require('../utils/logger');
+const tokenRevocation = require('../utils/tokenRevocation');
 const activityService = require('../modules/activity/activity.service');
 const { HEARTBEAT_SECONDS } = require('../utils/resolveAppActivity');
 const { resolveAppActivityForOrg } = require('../utils/resolveAppActivityForOrg');
@@ -57,32 +58,38 @@ const initSocketServer = (server) => {
                 return next(new Error('Invalid token'));
             }
 
+            // Logged out, or the password was changed after this token was made
+            if (await tokenRevocation.isRevoked(decoded)) {
+                return next(new Error('Session ended'));
+            }
+
             const empId = decoded.employeeId;
             if (empId) {
-                prisma.employee.findUnique({
+                const emp = await prisma.employee.findUnique({
                     where: { id: empId },
                     select: { status: true, organizationId: true, teamId: true, role: true }
-                }).then(emp => {
-                    if (emp && emp.status === 'DEACTIVATED') {
-                        return next(new Error('Account deactivated'));
-                    }
-                    socket.user = emp ? {
-                        ...decoded,
-                        organizationId: emp.organizationId || decoded.organizationId,
-                        teamId: emp.teamId || decoded.teamId,
-                        role: emp.role || decoded.role,
-                    } : decoded;
-                    return next();
-                }).catch(() => {
-                    socket.user = decoded;
-                    return next();
                 });
-                return;
+                // Without an employee there is no company: the one in an old token does not count
+                if (!emp) {
+                    return next(new Error('Account not linked to a company'));
+                }
+                if (emp.status === 'DEACTIVATED') {
+                    return next(new Error('Account deactivated'));
+                }
+                socket.user = {
+                    ...decoded,
+                    organizationId: emp.organizationId,
+                    teamId: emp.teamId || decoded.teamId,
+                    role: emp.role || decoded.role,
+                };
+                return next();
             }
 
             socket.user = decoded;
             next();
         } catch (err) {
+            // A database error is not a reason to let someone in: the connection is refused
+            logger.error('Socket authentication failed:', err.message);
             next(new Error('Authentication failed'));
         }
     });

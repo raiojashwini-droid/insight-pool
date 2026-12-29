@@ -1,6 +1,9 @@
 const tasksService = require('./tasks.service');
 const { successResponse, errorResponse } = require('../../utils/response');
 const { getOrganizationId } = require('../../utils/orgId');
+const { assertOwnTeam } = require('../../utils/managerTeam');
+
+const OWN_TEAM_ONLY = 'You can only give tasks to people of your own team';
 
 class TasksController {
     async createTask(req, res) {
@@ -14,6 +17,7 @@ class TasksController {
                 });
                 creatorId = user?.employeeId;
             }
+            await assertOwnTeam(req.user, [req.body.employeeId], OWN_TEAM_ONLY);
             const task = await tasksService.createTask(req.body, organizationId, creatorId);
             return successResponse(res, task, 'Task created successfully', 201);
         } catch (error) {
@@ -40,7 +44,6 @@ class TasksController {
                 effectiveEmployeeId = user?.employeeId;
             }
 
-            console.log(`[TasksController] Role: ${role}, Org: ${organizationId}, Resolved Emp: ${effectiveEmployeeId}`);
 
             let filter = {};
             if (role === 'EMPLOYEE' || (queryEmployeeId && queryEmployeeId !== 'null')) {
@@ -88,7 +91,10 @@ class TasksController {
                 return res.status(403).json({ success: false, message: "Only admins and managers can edit tasks" });
             }
             const { id } = req.params;
-            if (req.user.role === 'MANAGER') await tasksService.assertManagerCanChange(id, req.user.employeeId);
+            if (req.user.role === 'MANAGER') {
+                const current = await tasksService.assertManagerCanChange(id, req.user.employeeId);
+                if (req.body.employeeId && req.body.employeeId !== current.employeeId) await assertOwnTeam(req.user, [req.body.employeeId], OWN_TEAM_ONLY);
+            }
             const task = await tasksService.updateTask(id, req.body);
             return successResponse(res, task, 'Task updated successfully');
         } catch (error) {

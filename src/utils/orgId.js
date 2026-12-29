@@ -5,7 +5,7 @@
  * Tries: 
  * 1. req.user.organizationId (from JWT)
  * 2. req.user.employeeId (linked employee record)
- * 3. Global fallback to the first organization in DB
+ * There is no fallback to another organization: without one the request is refused (403).
  */
 async function getOrganizationId(req) {
     // 1. Check JWT

@@ -1,7 +1,15 @@
+const { managerTeamId, assertOwnTeam } = require('../../utils/managerTeam');
 const employeesService = require('./employees.service');
 const invitationService = require('../auth/invitation.service');
 const { inviteEmployeeSchema, updateEmployeeSchema } = require('./employees.validation');
 const { getOrganizationId } = require('../../utils/orgId');
+const prisma = require('../../config/db');
+
+// Pay is for the admin and for the person themselves
+const PAY_FIELDS = ['dailyRate', 'hourlyRate', 'payRateType'];
+const forViewer = (user, employee) => (user.role === 'ADMIN' || employee.id === user.employeeId
+    ? employee
+    : Object.fromEntries(Object.entries(employee).filter(([key]) => !PAY_FIELDS.includes(key))));
 
 const getEmployees = async (req, res, next) => {
     try {
@@ -13,7 +21,12 @@ const getEmployees = async (req, res, next) => {
             // Employees see only themselves
             filter = { id: currentEmployeeId };
         } else if (role === 'MANAGER') {
-            filter = { role: 'EMPLOYEE' };
+            // A manager who is not in any team has nobody to manage yet: the list stays empty
+            const teamId = await managerTeamId(currentEmployeeId);
+            if (!teamId) {
+                return res.status(200).json({ success: true, data: [] });
+            }
+            filter = { role: 'EMPLOYEE', teamId };
         }
         // ADMIN sees all members in the organization
 
@@ -84,7 +97,7 @@ const getEmployees = async (req, res, next) => {
 
         res.status(200).json({
             success: true,
-            data: formattedEmployees
+            data: formattedEmployees.map(emp => forViewer(req.user, emp))
         });
     } catch (error) {
         next(error);
@@ -110,12 +123,14 @@ const getEmployeeById = async (req, res, next) => {
             });
         }
 
-        const formattedEmployee = {
+        await assertOwnTeam(req.user, [employee.id]);
+
+        const formattedEmployee = forViewer(req.user, {
             ...employee,
             name: employee.fullName,
             team: employee.team ? employee.team.name : 'Unassigned',
             status: employee.status.toLowerCase()
-        };
+        });
 
         res.status(200).json({
             success: true,
@@ -131,13 +146,20 @@ const inviteEmployee = async (req, res, next) => {
         if (req.user.role !== 'ADMIN' && req.user.role !== 'MANAGER') {
             return res.status(403).json({ success: false, message: "Unauthorized" });
         }
-        const userOrgId = req.user?.organizationId || (req.user?.employeeId ? (await prisma.employee.findUnique({ where: { id: req.user.employeeId }, select: { organizationId: true } }))?.organizationId : null);
-        const orgId = userOrgId || req.body.organizationId || await getOrganizationId(req);
+        const orgId = await getOrganizationId(req); // never from the request body
         const validatedData = inviteEmployeeSchema.parse({
             ...req.body,
             organizationId: orgId
         });
         
+        // A manager adds people to their own team only, and does not set pay
+        if (req.user.role === 'MANAGER') {
+            const teamId = await managerTeamId(req.user.employeeId);
+            if (!teamId) return res.status(403).json({ success: false, message: 'You are not in a team yet. Ask an administrator to add you to one.' });
+            validatedData.teamId = teamId;
+            PAY_FIELDS.forEach(field => delete validatedData[field]);
+        }
+
         const role = validatedData.role || 'EMPLOYEE';
         
         // 1. Create employee in DB (status: ACTIVE or INVITED)
@@ -169,7 +191,7 @@ const inviteEmployee = async (req, res, next) => {
         return res.status(201).json({
             success: true,
             message: 'Employee created and saved to database successfully',
-            data: employee,
+            data: forViewer(req.user, employee),
             ...inviteResult,
         });
     } catch (error) {
@@ -188,6 +210,14 @@ const updateEmployee = async (req, res, next) => {
         }
         const { id } = req.params;
         const validatedData = updateEmployeeSchema.parse(req.body);
+        if (req.user.role === 'MANAGER') {
+            await assertOwnTeam(req.user, [id]);
+            // The team and the pay of a person are changed by an admin only
+            if (validatedData.teamId !== undefined && validatedData.teamId !== await managerTeamId(req.user.employeeId)) {
+                return res.status(403).json({ success: false, message: 'Only an administrator can move an employee to another team' });
+            }
+            ['teamId', ...PAY_FIELDS].forEach(field => delete validatedData[field]);
+        }
         const employee = await employeesService.updateEmployee(id, validatedData);
         
         // Map to industry/insightful format for frontend consistency
@@ -213,7 +243,7 @@ const updateEmployee = async (req, res, next) => {
         res.status(200).json({
             success: true,
             message: "Employee updated successfully",
-            data: formattedEmployee
+            data: forViewer(req.user, formattedEmployee)
         });
     } catch (error) {
         next(error);

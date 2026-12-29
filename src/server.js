@@ -8,6 +8,7 @@ const { initSocketServer } = require('./socket/server');
 const cleanupService = require('./modules/screenshots/cleanup.service');
 const reportScheduler = require('./modules/email-reports/reportScheduler');
 const aiSummary = require('./modules/ai/ai.summary');
+const reminders = require('./modules/reminders/reminders.scheduler');
 const { processAllStaleSessions } = require('./utils/attendanceSession');
 
 const server = app.listen(PORT, () => {
@@ -21,6 +22,9 @@ const server = app.listen(PORT, () => {
 
     // Daily / weekly AI summaries (does nothing until an admin turns them on)
     aiSummary.init();
+
+    // Deadline reminders for tasks, phases and projects (due tomorrow, due today, overdue)
+    reminders.init();
 
     // Auto clock-out when agent silent for 10+ minutes
     setInterval(() => {

@@ -33,7 +33,7 @@ async function sendViaBrevo(apiKey, from, { to, subject, html, text, attachments
             headers: { 'api-key': apiKey, accept: 'application/json' },
             timeout: 20000,
         });
-        console.log(`[EmailService] Email sent via Brevo to ${to}. MessageId: ${data?.messageId}`);
+        console.log(`[EmailService] Email sent via Brevo. MessageId: ${data?.messageId}`);
         return { sent: true, simulated: false, messageId: data?.messageId };
     } catch (err) {
         const reason = err.response?.data?.message || err.message;
@@ -96,22 +96,25 @@ async function sendMail({ to, subject, html, text, attachments }) {
     }
 
     if (!transport) {
-        console.log('\n================== EMAIL ALERT (Simulated / SMTP Not Configured) ==================');
-        console.log(`From:    ${from}`);
-        console.log(`To:      ${to}`);
-        console.log(`Subject: ${subject}`);
-        console.log(`Attachments: ${attachments ? attachments.map(a => a.filename).join(', ') : 'None'}`);
-        console.log(`Body:\n${text || html}`);
-        console.log('===================================================================================\n');
+        // The simulated mail shows the whole message: only while developing, never in production logs
+        if (process.env.NODE_ENV !== 'production') {
+            console.log('\n================== EMAIL ALERT (Simulated / SMTP Not Configured) ==================');
+            console.log(`From:    ${from}`);
+            console.log(`To:      ${to}`);
+            console.log(`Subject: ${subject}`);
+            console.log(`Attachments: ${attachments ? attachments.map(a => a.filename).join(', ') : 'None'}`);
+            console.log(`Body:\n${text || html}`);
+            console.log('===================================================================================\n');
+        }
         return { sent: false, simulated: true };
     }
 
     try {
         const info = await transport.sendMail({ from, to, subject, html, text, attachments });
-        console.log(`[EmailService] Real Email sent successfully to ${to}. MessageId: ${info.messageId}`);
+        console.log(`[EmailService] Email sent successfully. MessageId: ${info.messageId}`);
         return { sent: true, simulated: false, messageId: info.messageId };
     } catch (err) {
-        console.error(`[EmailService] Failed to send email to ${to}:`, err.message);
+        console.error(`[EmailService] Failed to send email:`, err.message);
         return { sent: false, simulated: false, error: err.message };
     }
 }

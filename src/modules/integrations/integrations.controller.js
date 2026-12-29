@@ -146,7 +146,7 @@ const handleWebhook = async (req, res) => {
         // Validate webhook signature
         const isValid = connector.validateWebhookSignature(req);
         if (!isValid) {
-            return errorResponse(res, 'Invalid webhook signature', 401);
+            return errorResponse(res, 'Invalid webhook signature, or no webhook secret is set on the server', 401);
         }
 
         const result = await connector.handleWebhook(req.body, req.headers);

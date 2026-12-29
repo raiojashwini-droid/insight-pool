@@ -43,8 +43,12 @@ const rulesSchema = z.object({
     pfCeilingOn: z.boolean(),
     esicEmployeeRate: percent,
     esicEmployerRate: percent,
-    esicGrossLimit: amount
-}).partial();
+    esicGrossLimit: amount,
+    overtimeEnabled: z.boolean(),
+    overtimeMultiplier: z.number().min(1, 'At least 1').max(5, 'At most 5'),
+    fullDayMinutes: z.number().int().min(60, 'At least 1 hour').max(960, 'At most 16 hours'),
+    halfDayMinutes: z.number().int().min(30, 'At least 30 minutes').max(960, 'At most 16 hours')
+}).partial().refine((r) => r.fullDayMinutes === undefined || r.halfDayMinutes === undefined || r.halfDayMinutes <= r.fullDayMinutes, { message: 'Half day cannot be longer than a full day', path: ['halfDayMinutes'] });
 
 const finalizeSchema = z.object({ employeeId: z.string().min(1), month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Month must be YYYY-MM'), reason: z.string().trim().max(300).optional() });
 

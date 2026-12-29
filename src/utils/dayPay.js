@@ -24,19 +24,22 @@
 
 const { mondayOf, addDays, buildDailyBreakdown } = require('./timesheetCalc');
 
-const DEFAULT_RULES = Object.freeze({ fullDayMinutes: 480, halfDayMinutes: 240, overtimeMultiplier: 1.5 });
+const DEFAULT_RULES = Object.freeze({ fullDayMinutes: 480, halfDayMinutes: 240, overtimeMultiplier: 1.5, overtimeEnabled: true });
 
 const toMinutes = (value) => {
     const minutes = Number(value);
     return Number.isFinite(minutes) && minutes > 0 ? minutes : 0;
 };
 
-const cleanRules = (rules = {}) => {
+const cleanRules = (given) => {
+    const rules = given || {}; // a missing or null setting means the defaults
     const full = Number(rules.fullDayMinutes) > 0 ? Number(rules.fullDayMinutes) : DEFAULT_RULES.fullDayMinutes;
     const half = Number(rules.halfDayMinutes) > 0 ? Number(rules.halfDayMinutes) : DEFAULT_RULES.halfDayMinutes;
     // A half day can never need more time than a full day
     const multiplier = Number(rules.overtimeMultiplier) >= 1 ? Number(rules.overtimeMultiplier) : DEFAULT_RULES.overtimeMultiplier;
-    return { fullDayMinutes: full, halfDayMinutes: Math.min(half, full), overtimeMultiplier: multiplier };
+    // Overtime is on unless the organization turned it off (a missing value means on)
+    const overtimeEnabled = rules.overtimeEnabled === false ? false : DEFAULT_RULES.overtimeEnabled;
+    return { fullDayMinutes: full, halfDayMinutes: Math.min(half, full), overtimeMultiplier: multiplier, overtimeEnabled };
 };
 
 // 1 = full day, 0.5 = half day, 0 = not paid
@@ -88,7 +91,7 @@ const calculateDayPay = (days = [], dailyRate = 0, rules) => {
             leave: !!day.leave,
             value,
             status,
-            overtimeMinutes: Math.max(0, minutes - cleanRules(rules).fullDayMinutes)
+            overtimeMinutes: cleanRules(rules).overtimeEnabled ? Math.max(0, minutes - cleanRules(rules).fullDayMinutes) : 0
         };
     });
 
@@ -219,4 +222,4 @@ const buildDayFlags = ({ leaves = [], holidays = [], startKey, endKey, workDays 
     return flags;
 };
 
-module.exports = { DEFAULT_RULES, dayValue, resolveDay, calculateDayPay, dailyMinutesInRange, leaveDateKeys, buildDayFlags, workingWeekdays, isWorkingDay };
+module.exports = { DEFAULT_RULES, cleanRules, dayValue, resolveDay, calculateDayPay, dailyMinutesInRange, leaveDateKeys, buildDayFlags, workingWeekdays, isWorkingDay };

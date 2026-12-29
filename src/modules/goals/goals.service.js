@@ -24,7 +24,7 @@ class GoalsService {
             include: {
                 stakeholders: {
                     include: {
-                        employee: true
+                        employee: { select: { id: true, fullName: true, avatar: true } }
                     }
                 },
                 activities: true
@@ -98,7 +98,7 @@ class GoalsService {
                 include: {
                     stakeholders: {
                         include: {
-                            employee: true
+                            employee: { select: { id: true, fullName: true, avatar: true } }
                         }
                     }
                 }
@@ -118,7 +118,7 @@ class GoalsService {
             include: {
                 stakeholders: {
                     include: {
-                        employee: true
+                        employee: { select: { id: true, fullName: true, avatar: true } }
                     }
                 }
             }

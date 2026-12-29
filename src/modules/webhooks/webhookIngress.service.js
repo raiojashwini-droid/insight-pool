@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const prisma = require('../../config/db');
+const { safeEqual, hmacHex, headerSecret } = require('../../utils/webhookAuth');
 
 /**
  * General-Purpose Webhook Ingress Engine
@@ -21,48 +22,40 @@ class WebhookIngressEngine {
      * Verify incoming webhook authenticity across diverse providers
      */
     verifySignature(provider, req, configuredSecret) {
-        if (!configuredSecret) return { verified: true, reason: 'No secret configured (Open Mode)' };
+        // No secret set by the admin: nobody can prove who they are, so nothing is accepted
+        if (!configuredSecret) return { verified: false, reason: 'No webhook secret is set for this organization' };
 
         const p = provider.toLowerCase();
 
-        // 1. GitLab token check
+        // 1. GitLab token check (header)
         if (p === 'gitlab') {
-            const token = req.headers['x-gitlab-token'];
-            const valid = token === configuredSecret;
+            const valid = safeEqual(req.headers['x-gitlab-token'], configuredSecret);
             return { verified: valid, reason: valid ? 'GitLab Token Verified' : 'Invalid X-Gitlab-Token' };
         }
 
-        // 2. GitHub HMAC SHA-256
+        // 2. GitHub HMAC SHA-256 of the exact bytes GitHub sent
         if (p === 'github') {
             const signature = req.headers['x-hub-signature-256'];
             if (!signature) return { verified: false, reason: 'Missing X-Hub-Signature-256 header' };
-            try {
-                const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
-                const hmac = crypto.createHmac('sha256', configuredSecret);
-                const digest = 'sha256=' + hmac.update(rawBody).digest('hex');
-                const valid = crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(digest));
-                return { verified: valid, reason: valid ? 'GitHub HMAC Verified' : 'HMAC Digest Mismatch' };
-            } catch (err) {
-                return { verified: false, reason: `HMAC verification error: ${err.message}` };
-            }
+            const valid = safeEqual(signature, 'sha256=' + hmacHex(configuredSecret, req));
+            return { verified: valid, reason: valid ? 'GitHub HMAC Verified' : 'HMAC Digest Mismatch' };
         }
 
-        // 3. Generic Bearer Token or Query Secret
-        const authHeader = req.headers['authorization'] || '';
-        const queryToken = req.query?.secret || req.query?.token;
-        const headerToken = req.headers['x-webhook-secret'] || authHeader.replace(/^Bearer\s+/i, '');
-
-        if (headerToken === configuredSecret || queryToken === configuredSecret) {
-            return { verified: true, reason: 'Standard Secret Token Verified' };
-        }
-
-        return { verified: false, reason: 'Secret authentication mismatch' };
+        // 3. Everything else: the secret in a header (X-Webhook-Secret or Bearer). Never in the URL.
+        const valid = safeEqual(headerSecret(req), configuredSecret);
+        return valid
+            ? { verified: true, reason: 'Standard Secret Token Verified' }
+            : { verified: false, reason: 'Secret authentication mismatch' };
     }
 
     /**
      * Process, Normalize, and Dispatch incoming Webhook payload
      */
-    async processIngress(provider, req, organizationId = 'default-org-id') {
+    async processIngress(provider, req, organizationId) {
+        // Which organization the event is for must be said by the sender; there is no default
+        if (typeof organizationId !== 'string' || !organizationId.trim()) {
+            throw Object.assign(new Error('orgId is required'), { statusCode: 400 });
+        }
         const p = provider.toLowerCase();
         const headers = req.headers;
         const body = req.body || {};
@@ -72,18 +65,20 @@ class WebhookIngressEngine {
         // Get configured secret from DB if available
         let secret = null;
         try {
-            const integration = await prisma.integration.findFirst({
+            // Several rows may match (the connector itself, its webhook, the general one): use the first that has a secret
+            const rows = await prisma.integration.findMany({
                 where: {
                     organizationId,
                     integrationId: { in: [p, `${p}_webhook`, 'webhooks_ingress'] }
                 }
             });
-            secret = integration?.config?.webhookSecret || integration?.config?.secret || null;
-        } catch (e) {}
+            const withSecret = rows.find((row) => row?.config?.webhookSecret || row?.config?.secret);
+            secret = withSecret ? (withSecret.config.webhookSecret || withSecret.config.secret) : null;
+        } catch (e) { secret = null; }
 
         // Verify Signature
         const verification = this.verifySignature(p, req, secret);
-        if (!verification.verified && secret) {
+        if (!verification.verified) {
             this.recordLog({
                 organizationId,
                 id: eventId,
@@ -93,7 +88,7 @@ class WebhookIngressEngine {
                 timestamp,
                 payloadSummary: 'Authentication Failed'
             });
-            throw new Error(`Unauthorized Webhook: ${verification.reason}`);
+            throw Object.assign(new Error(`Unauthorized Webhook: ${verification.reason}`), { statusCode: 401 });
         }
 
         // Normalize Event
@@ -143,6 +138,21 @@ class WebhookIngressEngine {
             dispatchedAction,
             timestamp
         };
+    }
+
+    async hasSecret(organizationId) {
+        const found = await prisma.integration.findFirst({ where: { organizationId, integrationId: 'webhooks_ingress' } });
+        return Boolean(found && found.config && found.config.webhookSecret);
+    }
+
+    async createSecret(organizationId) {
+        const secret = crypto.randomBytes(32).toString('hex');
+        await prisma.integration.upsert({
+            where: { organizationId_integrationId: { organizationId, integrationId: 'webhooks_ingress' } },
+            update: { connected: true, config: { webhookSecret: secret } },
+            create: { organizationId, integrationId: 'webhooks_ingress', connected: true, config: { webhookSecret: secret } },
+        });
+        return secret;
     }
 
     recordLog(entry) {

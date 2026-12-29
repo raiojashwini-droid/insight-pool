@@ -1,4 +1,5 @@
 const BaseConnector = require('./BaseConnector');
+const { safeEqual, hmacHex } = require('../../../utils/webhookAuth');
 const crypto = require('crypto');
 
 /**
@@ -178,8 +179,8 @@ class JiraConnector extends BaseConnector {
     validateWebhookSignature(req, secret) {
         const resolvedSecret = secret || process.env.JIRA_WEBHOOK_SECRET;
         if (!resolvedSecret) {
-            this.log('warn', 'No webhook secret configured; skipping signature validation');
-            return true;
+            this.log('warn', 'No webhook secret configured; webhook refused');
+            return false;
         }
 
         const signature = req.headers['x-hub-signature'] || req.headers['x-atlassian-webhook-identifier'];
@@ -188,16 +189,7 @@ class JiraConnector extends BaseConnector {
             return false;
         }
 
-        const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
-        const expected = crypto.createHmac('sha256', resolvedSecret).update(rawBody).digest('hex');
-
-        const sigBuf = Buffer.from(signature);
-        const expectedBuf = Buffer.from(expected);
-        if (sigBuf.length !== expectedBuf.length) {
-            return false;
-        }
-
-        return crypto.timingSafeEqual(sigBuf, expectedBuf);
+        return safeEqual(signature, hmacHex(resolvedSecret, req));
     }
 
     /**

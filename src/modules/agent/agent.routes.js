@@ -45,6 +45,8 @@ router.get('/health', agentController.getHealth);
 router.post('/register', agentController.register);
 router.get('/check-device/:deviceId', combinedAuth, agentController.checkDevice);
 
+router.post('/renew-token', combinedAuth, agentController.renewToken);
+
 // Agent ingestion routes - require authentication (agent token or JWT)
 router.post('/heartbeat', combinedAuth, access({ device: true }), agentController.heartbeat);
 router.post('/activity', combinedAuth, access(), agentController.logActivity);

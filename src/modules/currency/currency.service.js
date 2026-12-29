@@ -191,6 +191,9 @@ const switchCurrency = async (organizationId, to, { expectedRate, admin = {} } =
             counts.projects++;
         }
 
+        // The hourly cost kept with approved project time
+        await tx.projectTimeEntry.updateMany({ where: { organizationId, costRate: { not: null } }, data: { costRate: { multiply: rate } } });
+
         const invoices = await tx.invoice.findMany({ where: { organizationId }, select: { id: true, amount: true, subtotal: true, taxAmount: true, discount: true } });
         for (const i of invoices) {
             await tx.invoice.update({

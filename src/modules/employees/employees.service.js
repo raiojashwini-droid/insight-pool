@@ -361,7 +361,7 @@ const inviteEmployee = async (data) => {
         include: {
             team: true,
             workZone: true,
-            user: true
+            user: { select: { id: true, email: true, role: true } }
         }
     });
 
@@ -448,7 +448,7 @@ const updateEmployee = async (id, data) => {
     const employee = await prisma.employee.update({
         where: { id },
         data: updateData,
-        include: { user: true, workZone: true }
+        include: { user: { select: { id: true, email: true, role: true } }, workZone: true }
     });
 
     if (employeeData.shiftStartTime && employeeData.shiftEndTime) {

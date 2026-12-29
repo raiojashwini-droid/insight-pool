@@ -15,12 +15,25 @@ model User {
   name       String?
   avatar     String?   @db.Text
   employeeId String?   @unique
+  // A password change stops every token made before this moment
+  tokensValidAfter DateTime?
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
   employee   Employee? @relation(fields: [employeeId], references: [id])
   taskComments TaskComment[]
 
   @@map("users")
+}
+
+// A token that was logged out (one device). Rows can be deleted after expiresAt.
+model RevokedToken {
+  jti       String   @id @db.VarChar(64)
+  userId    String?
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
+  @@map("revoked_tokens")
 }
 
 model Organization {
@@ -54,6 +67,8 @@ model Organization {
   goals                   Goal[]
   integrations            Integration[]
   invoices                Invoice[]
+  phases                  Phase[]
+  phaseTemplates          PhaseTemplate[]
   liveActivities          LiveActivity[]
   locationLogs            LocationLog[]
   locations               Location[]
@@ -89,6 +104,7 @@ model Organization {
   shiftTemplates          ShiftTemplate[]
   leaveQuotas             LeaveQuota[]
   attendanceCorrections   AttendanceCorrection[]
+  projectTimeEntries ProjectTimeEntry[]
 
   @@map("organizations")
 }
@@ -184,6 +200,7 @@ model Employee {
   videoRecordings    VideoRecording[]
   managedProjects    Project[]           @relation("ProjectManager")
   createdTasks       Task[]              @relation("TaskCreator")
+  projectTimeEntries ProjectTimeEntry[]
 
   @@index([organizationId], map: "employees_organizationId_fkey")
   @@index([teamId], map: "employees_teamId_fkey")
@@ -195,7 +212,9 @@ model Project {
   id                 String               @id @default(uuid())
   name               String
   description        String?              @db.Text
+  // What the client pays for one hour
   billableRate       Float                @default(0)
+  // How much the company wants to spend on the project (labour cost is compared with it)
   budget             Float                @default(0)
   organizationId     String
   createdAt          DateTime             @default(now())
@@ -212,10 +231,131 @@ model Project {
   managerId          String?
   manager            Employee?            @relation("ProjectManager", fields: [managerId], references: [id], onDelete: SetNull)
   assignedTo         String?              @db.Text
+  phases             Phase[]
+  projectTimeEntries ProjectTimeEntry[]
 
   @@index([organizationId], map: "projects_organizationId_fkey")
   @@index([managerId], map: "projects_managerId_fkey")
   @@map("projects")
+}
+
+enum PhaseStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  COMPLETED
+}
+
+// One stage of a project, for example "Schematic Design". Tasks sit inside a phase.
+model Phase {
+  id             String       @id @default(uuid())
+  projectId      String
+  organizationId String
+  name           String
+  sortOrder      Int          @default(0)
+  plannedHours   Float?
+  startDate      DateTime?    @db.Date
+  dueDate        DateTime?    @db.Date
+  status         PhaseStatus  @default(NOT_STARTED)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  project        Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  tasks          Task[]
+  projectTimeEntries ProjectTimeEntry[]
+
+  @@index([projectId, sortOrder])
+  @@index([organizationId])
+  @@map("phases")
+}
+
+enum ProjectTimeSource {
+  TIMER
+  AGENT
+  MANUAL
+}
+
+enum ProjectTimeStatus {
+  DRAFT
+  SUBMITTED
+  APPROVED
+  REJECTED
+}
+
+// Time spent on a project. Timer, agent and hand-typed time are all saved here.
+model ProjectTimeEntry {
+  id             String            @id @default(uuid())
+  organizationId String
+  employeeId     String
+  // Empty = agent time with no job selected (unassigned)
+  projectId      String?
+  phaseId        String?
+  taskId         String?
+  // The day of the work, in the organization time zone
+  date           DateTime          @db.Date
+  // Only timer and agent time have a start and an end
+  startTime      DateTime?
+  endTime        DateTime?
+  // Seconds
+  duration       Int
+  description    String?           @db.Text
+  billable       Boolean           @default(true)
+  source         ProjectTimeSource
+  // DRAFT -> SUBMITTED -> APPROVED (locked) or REJECTED -> SUBMITTED again. Only an admin approves.
+  status         ProjectTimeStatus @default(DRAFT)
+  reviewedById   String?
+  reviewedAt     DateTime?
+  // What one hour of the person cost when the time was approved, so a later pay change does not alter old projects
+  costRate       Float?
+  // Why it was rejected or opened again
+  reviewNote     String?           @db.Text
+  // The invoice that already bills this time (empty = not billed yet)
+  invoiceId      String?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employee       Employee          @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  project        Project?          @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  phase          Phase?            @relation(fields: [phaseId], references: [id], onDelete: Restrict)
+  task           Task?             @relation(fields: [taskId], references: [id], onDelete: Restrict)
+  invoice        Invoice?          @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, date])
+  @@index([employeeId, date])
+  @@index([projectId, date])
+  @@index([phaseId])
+  @@index([taskId])
+  @@index([invoiceId])
+  @@index([organizationId, status])
+  @@map("project_time_entries")
+}
+
+// A ready list of phases (and their first tasks) that a new project can start from
+model PhaseTemplate {
+  id             String               @id @default(uuid())
+  organizationId String
+  name           String
+  description    String?              @db.Text
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+  organization   Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  phases         PhaseTemplatePhase[]
+
+  @@index([organizationId])
+  @@map("phase_templates")
+}
+
+model PhaseTemplatePhase {
+  id           String        @id @default(uuid())
+  templateId   String
+  name         String
+  sortOrder    Int           @default(0)
+  plannedHours Float?
+  // Names of the tasks to create inside this phase, saved as a JSON list
+  taskNames    String?       @db.Text
+  template     PhaseTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+
+  @@index([templateId, sortOrder])
+  @@map("phase_template_phases")
 }
 
 model ProjectAssignment {
@@ -280,7 +420,12 @@ model Task {
   createdBy          Employee?            @relation("TaskCreator", fields: [createdById], references: [id], onDelete: SetNull)
   subtasks           TaskSubtask[]
   comments           TaskComment[]
+  // The phase of the project this task belongs to (empty for tasks made before phases existed)
+  phaseId            String?
+  phase              Phase?               @relation(fields: [phaseId], references: [id], onDelete: SetNull)
+  projectTimeEntries ProjectTimeEntry[]
 
+  @@index([phaseId], map: "tasks_phaseId_fkey")
   @@index([employeeId], map: "tasks_employeeId_fkey")
   @@index([organizationId], map: "tasks_organizationId_fkey")
   @@index([projectId], map: "tasks_projectId_fkey")
@@ -438,6 +583,10 @@ model PayrollSetting {
   esicEmployeeRate Float        @default(0.75)
   esicEmployerRate Float        @default(3.25)
   esicGrossLimit   Float        @default(21000)
+  overtimeEnabled    Boolean      @default(true)
+  overtimeMultiplier Float        @default(1.5)
+  fullDayMinutes     Int          @default(480)
+  halfDayMinutes     Int          @default(240)
   updatedById      String?
   updatedByName    String?
   createdAt        DateTime     @default(now())
@@ -756,6 +905,7 @@ model Invoice {
   paymentRef     String?
   items          InvoiceItem[]
   timeLogs       ProjectTimeLog[]
+  timeEntries    ProjectTimeEntry[]
 
   @@index([organizationId], map: "invoices_organizationId_fkey")
   @@map("invoices")

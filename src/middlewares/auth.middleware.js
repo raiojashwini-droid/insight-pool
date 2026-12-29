@@ -1,8 +1,11 @@
 const { verifyToken } = require('../utils/jwt');
 const { errorResponse } = require('../utils/response');
 const prisma = require('../config/db');
+const tokenRevocation = require('../utils/tokenRevocation');
 
-const authMiddleware = async (req, res, next) => {
+const NO_COMPANY = 'Your account is not linked to a company. Please contact your administrator.';
+
+const authenticate = ({ needsCompany = true } = {}) => async (req, res, next) => {
     try {
         const authHeader = req.headers.authorization;
 
@@ -15,6 +18,11 @@ const authMiddleware = async (req, res, next) => {
 
         if (!decoded) {
             return errorResponse(res, 'Invalid or expired token!', 401);
+        }
+
+        // Logged out, or the password was changed after this token was made
+        if (await tokenRevocation.isRevoked(decoded)) {
+            return errorResponse(res, 'Your session has ended. Please log in again.', 401);
         }
 
         // Check if employee account is deactivated
@@ -71,15 +79,21 @@ const authMiddleware = async (req, res, next) => {
 
             if (emp) {
                 req.user.employeeId   = emp.id;
-                req.user.organizationId = emp.organizationId || 'default-org-id';
+                req.user.organizationId = emp.organizationId;
                 req.user.teamId       = emp.teamId || null;
                 // Always use the DB role so stale tokens can't bypass role-based filters
                 req.user.role = emp.role;
-            } else if (!req.user.organizationId) {
-                req.user.organizationId = 'default-org-id';
+            } else {
+                // No employee, so no company: an old token does not give one either
+                req.user.organizationId = null;
             }
         } catch (e) {
-            // Fallback to decoded token values
+            // Fallback to decoded token values; without a company in the token it is a server error, not a 403
+            if (!req.user.organizationId && needsCompany) throw e;
+        }
+
+        if (!req.user.organizationId && needsCompany) {
+            return res.status(403).json({ success: false, code: 'NO_COMPANY', message: NO_COMPANY });
         }
 
         next();
@@ -89,4 +103,6 @@ const authMiddleware = async (req, res, next) => {
     }
 };
 
-module.exports = authMiddleware;
+module.exports = authenticate();
+// Only for signing out: works for an account without a company too
+module.exports.withoutCompany = authenticate({ needsCompany: false });
