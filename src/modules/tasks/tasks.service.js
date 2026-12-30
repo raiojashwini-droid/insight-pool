@@ -2,7 +2,18 @@ const prisma = require('../../config/db');
 const { recordTimer } = require('../project-time/projectTime.recorder');
 const { getIO } = require('../../socket/server');
 const crypto = require('crypto');
+const { notify } = require('../../utils/notify');
 const { secondsByTask } = require('../../utils/trackedTime');
+
+// Tell the employee a task was given to them
+const notifyTaskAssigned = (task, organizationId) => notify(organizationId, {
+    title: 'New task assigned',
+    description: `${task.name}${task.project ? ` (${task.project.name})` : ''}`,
+    type: 'info',
+    link: '/tasks',
+    targetUserId: task.employeeId,
+    metadata: { event: 'task-assigned', taskId: task.id, employeeId: task.employeeId }
+});
 
 const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
 
@@ -139,6 +150,8 @@ class TasksService {
             io.to(`org_${organizationId}`).emit('task:update', { taskId: task.id, type: 'new' });
         }
 
+        if (employeeId) await notifyTaskAssigned(task, organizationId);
+
         return task;
     }
 
@@ -274,6 +287,10 @@ class TasksService {
         const io = getIO();
         if (io && task) {
             io.to(`org_${task.organizationId}`).emit('task:update', { taskId: id, type: 'update' });
+        }
+
+        if (employeeId && existingTask && existingTask.employeeId !== employeeId) {
+            await notifyTaskAssigned(task, task.organizationId);
         }
 
         return task;

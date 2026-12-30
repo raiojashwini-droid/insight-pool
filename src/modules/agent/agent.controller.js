@@ -12,6 +12,7 @@ const invitationService = require('../auth/invitation.service');
 const { signAgentToken } = require('../../utils/agentToken');
 const { signUploadUrls } = require('../../utils/signedUploads');
 const { sendIdleAlertEmail } = require('../../utils/email.service');
+const { notifyAgentPending, notifyAgentDecision, notifyIdleAlert } = require('./agent.notify');
 
 const register = async (req, res) => {
     try {
@@ -172,6 +173,14 @@ const register = async (req, res) => {
                 });
                 if (io && emp) {
                     io.to(`org_${emp.organizationId}`).emit('agent:pending', {
+                        agentId: agent.id,
+                        employeeId: targetEmployeeId,
+                        employeeName: emp.fullName
+                    });
+                }
+                if (emp) {
+                    await notifyAgentPending({
+                        organizationId: emp.organizationId,
                         agentId: agent.id,
                         employeeId: targetEmployeeId,
                         employeeName: emp.fullName
@@ -484,6 +493,14 @@ const updateStatus = async (req, res) => {
             if (io) io.to(`employee_${agent.employeeId}`).emit('agent:rejected');
         }
 
+        if (status === 'active' || status === 'rejected') {
+            await notifyAgentDecision({
+                organizationId: req.user.organizationId,
+                employeeId: agent.employeeId,
+                status
+            });
+        }
+
         res.status(200).json({ success: true, data: agent });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -706,6 +723,13 @@ const handleIdleActivity = async (req, res) => {
                 } catch (alertErr) {
                     console.error('[AgentController] Error creating AlertLog:', alertErr.message);
                 }
+
+                await notifyIdleAlert({
+                    organizationId,
+                    employeeId,
+                    message: realInactivityMsg,
+                    alertId: alertRecord && alertRecord.id
+                });
 
                 // 5. Find assigned Manager or Admin for Email Alert
                 let manager = null;

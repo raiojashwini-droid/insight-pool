@@ -1,4 +1,5 @@
 const prisma = require('../../config/db');
+const { notify } = require('../../utils/notify');
 const { managerTeamId } = require('../../utils/managerTeam');
 const {
     mondayOf,
@@ -357,6 +358,15 @@ const timesheetsService = {
             orderBy: { createdAt: 'desc' }
         });
 
+        // Managers/admins see it; employee does not (no target), a manager only for their own team
+        await notify(organizationId, {
+            title: isResubmission ? 'Timesheet resubmitted' : 'Timesheet submitted',
+            description: `${emp.fullName} submitted the timesheet for the week of ${new Date(weekStart).toISOString().slice(0, 10)} for approval.`,
+            type: 'info',
+            link: '/time-attendance',
+            metadata: { event: 'timesheet-submitted', timesheetId: currentPayload.timesheetId, employeeId }
+        });
+
         return {
             ...currentPayload,
             status: updated.status,
@@ -501,6 +511,18 @@ const timesheetsService = {
                 }
             })
         ]);
+
+        const approved = normalizedDecision === 'APPROVED';
+        await notify(organizationId, {
+            title: approved ? 'Timesheet approved' : 'Timesheet rejected',
+            description: approved
+                ? 'Your weekly timesheet was approved.'
+                : `Your weekly timesheet was rejected: ${cleanComment}`,
+            type: approved ? 'success' : 'warning',
+            link: '/time-attendance',
+            targetUserId: timesheet.employeeId,
+            metadata: { event: approved ? 'timesheet-approved' : 'timesheet-rejected', timesheetId: timesheet.id, employeeId: timesheet.employeeId }
+        });
 
         return await timesheetsService.getWeeklyTimesheet(organizationId, timesheet.employeeId, timesheet.weekStart);
     },
@@ -654,6 +676,15 @@ const timesheetsService = {
                 }
             })
         ]);
+
+        await notify(organizationId, {
+            title: 'Timesheet reopened',
+            description: cleanReason ? `Your timesheet was reopened for changes: ${cleanReason}` : 'Your timesheet was reopened for changes. Please update and submit it again.',
+            type: 'warning',
+            link: '/time-attendance',
+            targetUserId: timesheet.employeeId,
+            metadata: { event: 'timesheet-reopened', timesheetId: timesheet.id, employeeId: timesheet.employeeId }
+        });
 
         return await timesheetsService.getWeeklyTimesheet(organizationId, timesheet.employeeId, timesheet.weekStart);
     },

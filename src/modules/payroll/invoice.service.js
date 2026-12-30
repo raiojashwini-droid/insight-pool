@@ -4,6 +4,7 @@ const { roundMoney } = require('../../utils/money');
 const { addDays } = require('../../utils/timesheetCalc');
 const { createAuditLog } = require('../../utils/audit.util');
 const { sendMail } = require('../../utils/email.service');
+const { notify } = require('../../utils/notify');
 const { invoicePage, invoiceEmail } = require('./invoice.template');
 
 const fail = (message, statusCode = 400) => {
@@ -11,6 +12,12 @@ const fail = (message, statusCode = 400) => {
     err.statusCode = statusCode;
     return err;
 };
+
+// Admin/manager bell (organisation level, no employee target)
+const notifyInvoice = (organizationId, invoice, title, description, type) => notify(organizationId, {
+    title, description, type, link: '/payroll',
+    metadata: { event: 'invoice', invoiceId: invoice.id, status: invoice.status }
+});
 
 const KEY = /^\d{4}-\d{2}-\d{2}$/;
 const dayDate = (key) => new Date(`${key}T00:00:00Z`);
@@ -287,6 +294,7 @@ const sendInvoice = async (organizationId, id, admin, ip) => {
 
     const updated = await prisma.invoice.update({ where: { id }, data: { status: 'SENT', sentAt: new Date() }, include: { items: true } });
     await audit(organizationId, admin, ip, 'Invoice sent', updated, { to: invoice.clientEmail, simulated: !!result.simulated });
+    await notifyInvoice(organizationId, updated, 'Invoice sent', `Invoice ${updated.invoiceNumber} was emailed to ${updated.clientName}.`, 'info');
     return { invoice: withDisplayStatus(updated), emailSimulated: !!result.simulated };
 };
 
@@ -307,6 +315,7 @@ const markPaid = async (organizationId, id, data, admin, ip) => {
         include: { items: true }
     });
     await audit(organizationId, admin, ip, 'Invoice marked paid', updated, { method, reference: data.paymentRef || null });
+    await notifyInvoice(organizationId, updated, 'Invoice paid', `Invoice ${updated.invoiceNumber} from ${updated.clientName} was marked paid.`, 'success');
     return withDisplayStatus(updated);
 };
 
@@ -320,6 +329,7 @@ const cancelInvoice = async (organizationId, id, admin, ip) => {
         return tx.invoice.update({ where: { id }, data: { status: 'CANCELLED' }, include: { items: true } });
     });
     await audit(organizationId, admin, ip, 'Invoice cancelled', updated);
+    await notifyInvoice(organizationId, updated, 'Invoice cancelled', `Invoice ${updated.invoiceNumber} was cancelled.`, 'warning');
     return withDisplayStatus(updated);
 };
 

@@ -1282,13 +1282,14 @@ const attendanceService = {
                 io.to(`org_${organizationId}`).emit('employee:status', { employeeId, status: 'BREAK' });
             }
 
+
             // Persist notification for start break (scoped to employeeId)
             try {
                 const empUser = await prisma.employee.findUnique({ where: { id: employeeId }, include: { user: true } });
                 const empName = empUser?.user?.name || empUser?.fullName || `Employee ${employeeId}`;
                 await prisma.notification.create({
                     data: {
-                        organizationId,
+                        organizationId: organizationId,
                         title: 'Break started',
                         description: `${empName} started a break`,
                         type: 'warning',
@@ -1384,6 +1385,7 @@ const attendanceService = {
                 io.to(`org_${employee.organizationId}`).emit('attendance:update', { employeeId, type: 'break-end' });
                 io.to(`org_${employee.organizationId}`).emit('employee:status', { employeeId, status: 'ACTIVE' });
             }
+
 
             // Persist notification for end break (scoped to employeeId)
             try {

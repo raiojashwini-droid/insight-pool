@@ -3,6 +3,7 @@
  * Everything is scoped by organization. Salary is sensitive: nothing here is returned by other modules.
  */
 const prisma = require('../../config/db');
+const { notify } = require('../../utils/notify');
 const { createAuditLog } = require('../../utils/audit.util');
 const { getOrgCurrency } = require('../../utils/orgCurrency');
 const { cleanRules, parseList, monthlyGrossOf, DEFAULT_RULES } = require('../../utils/salaryCalc');
@@ -152,6 +153,14 @@ const salaryService = {
                 monthlyGrossBefore: before ? monthlyGrossOf(before) : null, monthlyGrossAfter: monthlyGrossOf(saved)
             }
         });
+        await notify(organizationId, {
+            title: 'Salary structure updated',
+            description: `Your salary structure was updated, effective ${data.effectiveFrom}.`,
+            type: 'info',
+            link: '/my-payslip',
+            targetUserId: employeeId,
+            metadata: { event: 'salary-changed', employeeId, effectiveFrom: data.effectiveFrom }
+        });
         return shapeStructure(saved);
     },
 
@@ -226,6 +235,14 @@ const salaryService = {
         await createAuditLog({
             organizationId, userId: admin.id, action: 'Payslip finalized', status: 'Success',
             metadata: { employeeId, employee: person.fullName, period: month, netPay: record.netPay }
+        });
+        await notify(organizationId, {
+            title: `Payslip ready for ${month}`,
+            description: 'Your payslip is finalized. You can view it in My Payslip.',
+            type: 'success',
+            link: '/my-payslip',
+            targetUserId: employeeId,
+            metadata: { event: 'payslip-finalized', employeeId, period: month }
         });
         return shapeSlip(row);
     },
