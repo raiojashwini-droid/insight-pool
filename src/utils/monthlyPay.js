@@ -54,7 +54,7 @@ const COUNTS = ['fullDays', 'halfDays', 'leaveDays', 'unpaidLeaveDays', 'holiday
  * @returns null when the person is not paid monthly (or has no structure at all), else
  *   { gross, deductions, net, dailyRate, counts, earnings[], deductionLines[], extraDaysPay, overtimePay, employer, warnings, usesSalary }
  */
-const monthlyPayForRange = ({ employee, structures, rules, currency = 'INR', workDays, startKey, endKey, dayPayFor }) => {
+const monthlyPayForRange = ({ employee, structures, rules, currency = 'INR', workDays, offDays, startKey, endKey, dayPayFor }) => {
     if (!employee || employee.payRateType !== 'MONTHLY' || !structures || !structures.length) return null;
 
     const round = (v) => roundMoney(v, currency);
@@ -83,7 +83,7 @@ const monthlyPayForRange = ({ employee, structures, rules, currency = 'INR', wor
         const sal = calculateSalary({
             structure, rules,
             payableDays: dayPay.payableDays,
-            workingDays: workingDaysInMonth(seg.month, workDays),
+            workingDays: workingDaysInMonth(seg.month, workDays, offDays),
             overtimeMinutes: dayPay.overtimeMinutes,
             currency
         });

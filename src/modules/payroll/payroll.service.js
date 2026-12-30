@@ -8,6 +8,7 @@ const { getOrgCurrency } = require('../../utils/orgCurrency');
 const { tzOffsetMinutes } = require('../../utils/orgTime');
 const { workingDaysInMonth } = require('../../utils/salaryCalc');
 const { monthlyPayForRange } = require('../../utils/monthlyPay');
+const { loadRosterOffDays } = require('../../utils/rosterOff');
 const attendanceLock = require('../attendance/attendanceLock.service');
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -15,7 +16,7 @@ const dayKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDa
 
 // Pay by the day, from the attendance, manual time and breaks loaded for this employee
 // Approved paid leave and paid holidays on working days count as a paid day; unpaid leave and unpaid holidays do not
-const payForPeriod = (emp, start, end, now, offsetMinutes = 0, workDays, holidays = [], rules) => calculateDayPay(
+const payForPeriod = (emp, start, end, now, offsetMinutes = 0, workDays, holidays = [], rules, offDays) => calculateDayPay(
     dailyMinutesInRange({
         attendance: emp.attendance || [],
         manual: emp.manualTimeEntries || [],
@@ -24,7 +25,7 @@ const payForPeriod = (emp, start, end, now, offsetMinutes = 0, workDays, holiday
         endKey: dayKey(end),
         nowMs: now.getTime(),
         offsetMinutes,
-        dayFlags: buildDayFlags({ leaves: emp.timeOffs || [], holidays, startKey: dayKey(start), endKey: dayKey(end), workDays })
+        dayFlags: buildDayFlags({ leaves: emp.timeOffs || [], holidays, startKey: dayKey(start), endKey: dayKey(end), workDays, offDays })
     }),
     emp.dailyRate,
     rules
@@ -34,12 +35,13 @@ const payForPeriod = (emp, start, end, now, offsetMinutes = 0, workDays, holiday
 const dateFromKey = (key) => { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d); };
 
 // Pay of a monthly-paid person for the period, or null when the person is paid by the day (see utils/monthlyPay)
-const monthlyPayFor = (emp, org, start, end, now, offsetMinutes, holidays, saved = new Map()) => monthlyPayForRange({
+const monthlyPayFor = (emp, org, start, end, now, offsetMinutes, holidays, saved = new Map(), offDays) => monthlyPayForRange({
     employee: emp,
     structures: emp.salaryStructures || [],
     rules: org && org.payrollSetting,
     currency: (org && org.currency) || 'INR',
     workDays: org && org.workDays,
+    offDays,
     startKey: dayKey(start),
     endKey: dayKey(end),
     dayPayFor: (startKey, endKey) => {
@@ -53,9 +55,16 @@ const monthlyPayFor = (emp, org, start, end, now, offsetMinutes, holidays, saved
             const overtimePay = day.overtimeEnabled ? Math.round(((counts.overtimeMinutes || 0) / 60) * (rate / (day.fullDayMinutes / 60)) * day.overtimeMultiplier * 100) / 100 : 0;
             return { ...counts, overtimePay, totalPay: Math.round(((counts.payableDays || 0) * rate + overtimePay) * 100) / 100, dailyRate: rate };
         }
-        return payForPeriod(emp, dateFromKey(startKey), dateFromKey(endKey), now, offsetMinutes, org && org.workDays, holidays, org && org.payrollSetting);
+        return payForPeriod(emp, dateFromKey(startKey), dateFromKey(endKey), now, offsetMinutes, org && org.workDays, holidays, org && org.payrollSetting, offDays);
     }
 });
+
+// Weekly offs from the roster for the whole month(s) of the period (the salary of a month needs all of its days)
+const loadOffDays = (organizationId, employees, start, end) => {
+    const [y, m] = dayKey(end).split('-').map(Number);
+    const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    return loadRosterOffDays(organizationId, employees.map(e => e.id), `${dayKey(start).slice(0, 7)}-01`, `${y}-${pad(m)}-${pad(last)}`);
+};
 
 // The months a period touches, for loading the saved counts
 const monthsOfPeriod = (start, end) => require('../../utils/monthlyPay').monthSegments(dayKey(start), dayKey(end)).map(s => s.month);
@@ -167,9 +176,10 @@ const getPayrollSummary = async (organizationId, params = {}, requester = { role
     let approvedHours = 0;
     
     const savedCounts = await attendanceLock.payCounts(organizationId, monthsOfPeriod(start, end), employees.map(e => e.id));
+    const offBy = await loadOffDays(organizationId, employees, start, end);
     employees.forEach(emp => {
         const hasApprovedTimesheets = emp.timesheets && emp.timesheets.length > 0;
-        const monthly = monthlyPayFor(emp, org, start, end, now, offsetMinutes, holidays, savedCounts);
+        const monthly = monthlyPayFor(emp, org, start, end, now, offsetMinutes, holidays, savedCounts, offBy.get(emp.id));
 
         if (monthly) {
             // Monthly salary: the pay comes from the salary structure, hours from the approved timesheets or live time
@@ -226,7 +236,7 @@ const getPayrollSummary = async (organizationId, params = {}, requester = { role
 
             const netSeconds = netWork.reduce((acc, [s, e]) => acc + (e - s), 0) / 1000;
             const empHours = netSeconds / 3600;
-            const empPay = payForPeriod(emp, start, end, now, offsetMinutes, org && org.workDays, holidays, org && org.payrollSetting).totalPay;
+            const empPay = payForPeriod(emp, start, end, now, offsetMinutes, org && org.workDays, holidays, org && org.payrollSetting, offBy.get(emp.id)).totalPay;
 
             totalHours += empHours;
             totalGross += empPay;
@@ -332,7 +342,6 @@ const getPayrollRecords = async (organizationId, startDate, endDate, params = {}
     const qEnd = new Date(end.getTime() - offsetMinutes * 60000);
     const holidays = await loadHolidays(organizationId, start, end);
     const monthKey = startStr.slice(0, 7);
-    const orgWorkingDays = workingDaysInMonth(monthKey, org && org.workDays);
 
     const employees = await prisma.employee.findMany({
         where: employeeWhere,
@@ -370,6 +379,7 @@ const getPayrollRecords = async (organizationId, startDate, endDate, params = {}
     });
 
     const savedCounts = await attendanceLock.payCounts(organizationId, monthsOfPeriod(start, end), employees.map(e => e.id));
+    const offBy = await loadOffDays(organizationId, employees, start, end);
     const periodLabel = `${start.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} – ${end.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`;
 
     return employees.map(emp => {
@@ -381,7 +391,7 @@ const getPayrollRecords = async (organizationId, startDate, endDate, params = {}
         let timesheetStatus = 'PENDING_APPROVAL';
 
         // Days worked come from the tracked time; an approved timesheet keeps the pay it was approved with
-        const dayPay = payForPeriod(emp, start, end, now, offsetMinutes, org && org.workDays, holidays, org && org.payrollSetting);
+        const dayPay = payForPeriod(emp, start, end, now, offsetMinutes, org && org.workDays, holidays, org && org.payrollSetting, offBy.get(emp.id));
 
         if (hasApprovedTimesheets) {
             // Authoritative: Use approved timesheet hours & pay
@@ -437,7 +447,7 @@ const getPayrollRecords = async (organizationId, startDate, endDate, params = {}
             }
         }
 
-        const monthly = monthlyPayFor(emp, org, start, end, now, offsetMinutes, holidays, savedCounts);
+        const monthly = monthlyPayFor(emp, org, start, end, now, offsetMinutes, holidays, savedCounts, offBy.get(emp.id));
         let deductions = 0;
         let netPay = 0;
         let effectiveDailyRate = dayPay.dailyRate;
@@ -477,7 +487,7 @@ const getPayrollRecords = async (organizationId, startDate, endDate, params = {}
             avatar: `https://ui-avatars.com/api/?name=${encodeURIComponent(emp.fullName)}&background=random`,
             period: periodLabel,
             totalHours,
-            workingDays: orgWorkingDays,
+            workingDays: workingDaysInMonth(monthKey, org && org.workDays, offBy.get(emp.id)),
             employeeId: emp.id,
             dailyRate: effectiveDailyRate,
             // A monthly person shows the same day counts the salary was calculated from (saved ones for a locked month)

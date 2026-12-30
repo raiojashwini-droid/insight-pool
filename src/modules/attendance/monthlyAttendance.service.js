@@ -14,6 +14,7 @@ const { mondayOf, addDays, buildDailyBreakdown } = require('../../utils/timeshee
 const { calculateDayPay, buildDayFlags, workingWeekdays } = require('../../utils/dayPay');
 const { tzOffsetMinutes } = require('../../utils/orgTime');
 const { loadHolidays } = require('../../utils/holidays');
+const { loadRosterOffDays } = require('../../utils/rosterOff');
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -125,6 +126,9 @@ const getMonthlyAttendance = async (organizationId, monthInput, filters = {}, re
         loadHolidays(organizationId, startMs, new Date(endMs.getTime() - 1))
     ]) : [[], [], [], [], await loadHolidays(organizationId, startMs, new Date(endMs.getTime() - 1))];
 
+    // Weekly offs from the roster (a week with shifts: the days without a shift are the person's weekly off)
+    const offBy = ids.length ? await loadRosterOffDays(organizationId, ids, startKey, endKey) : new Map();
+
     const groupBy = (rows) => {
         const map = new Map();
         for (const row of rows) {
@@ -144,7 +148,8 @@ const getMonthlyAttendance = async (organizationId, monthInput, filters = {}, re
             holidays,
             startKey,
             endKey,
-            workDays: org && org.workDays
+            workDays: org && org.workDays,
+            offDays: offBy.get(emp.id)
         });
 
         // Net minutes per day, week by week, with the same break and overlap handling as the timesheet

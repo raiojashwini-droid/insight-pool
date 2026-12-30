@@ -11,11 +11,12 @@ const { loadHolidays } = require('../../utils/holidays');
 const { tzOffsetMinutes } = require('../../utils/orgTime');
 const { getOrgCurrency } = require('../../utils/orgCurrency');
 const { effectiveStructure } = require('../../utils/monthlyPay');
+const { loadRosterOffDays } = require('../../utils/rosterOff');
 const { workingDaysInMonth, monthlyGrossOf } = require('../../utils/salaryCalc');
 
 // What one working day pays. A daily-rate person: the daily rate. A monthly-salary person: the monthly gross
 // of the structure in force that month divided by the working days of the month (the same day value the payslip uses).
-const dayRateFor = async (prismaClient, employee, organizationId, weekStartKey, weekEndKey, workDays) => {
+const dayRateFor = async (prismaClient, employee, organizationId, weekStartKey, weekEndKey, workDays, offDays) => {
     if (!employee || employee.payRateType !== 'MONTHLY' || !prismaClient.salaryStructure) return employee.dailyRate;
     try {
         const structures = await prismaClient.salaryStructure.findMany({
@@ -24,7 +25,7 @@ const dayRateFor = async (prismaClient, employee, organizationId, weekStartKey, 
         });
         const structure = effectiveStructure(structures, weekEndKey);
         if (!structure) return employee.dailyRate; // the salary starts later: the daily rate still applies
-        const days = workingDaysInMonth(weekEndKey.slice(0, 7), workDays);
+        const days = workingDaysInMonth(weekEndKey.slice(0, 7), workDays, offDays);
         return days > 0 ? monthlyGrossOf(structure) / days : 0;
     } catch {
         return employee.dailyRate;
@@ -155,8 +156,13 @@ const timesheetsService = {
             }
         });
         const holidays = await loadHolidays(organizationId, startMs, endMs);
-        const dayFlags = buildDayFlags({ leaves, holidays, startKey: weekStart, endKey: addDays(weekStart, 6), workDays: org && org.workDays });
-        const dayPay = calculateDayPay(days.map(day => ({ date: day.date, minutes: day.minutes, override: day.override, ...dayFlags.get(day.date) })), await dayRateFor(prisma, employee, organizationId, weekStart, addDays(weekStart, 6), org && org.workDays), org && org.payrollSetting);
+        // Weekly offs from the roster: the week itself, and the whole month of its last day for a monthly salary
+        const lastDay = addDays(weekStart, 6);
+        const monthFirst = `${lastDay.slice(0, 7)}-01`;
+        const monthLast = `${lastDay.slice(0, 7)}-${String(new Date(Date.UTC(Number(lastDay.slice(0, 4)), Number(lastDay.slice(5, 7)), 0)).getUTCDate()).padStart(2, '0')}`;
+        const offDays = (await loadRosterOffDays(organizationId, [employeeId], weekStart < monthFirst ? weekStart : monthFirst, lastDay > monthLast ? lastDay : monthLast)).get(employeeId);
+        const dayFlags = buildDayFlags({ leaves, holidays, startKey: weekStart, endKey: lastDay, workDays: org && org.workDays, offDays });
+        const dayPay = calculateDayPay(days.map(day => ({ date: day.date, minutes: day.minutes, override: day.override, ...dayFlags.get(day.date) })), await dayRateFor(prisma, employee, organizationId, weekStart, lastDay, org && org.workDays, offDays), org && org.payrollSetting);
         const pay = { totalPay: dayPay.totalPay };
         // Overtime is the time beyond a full day, day by day (not a weekly threshold)
         const overtimeMinutes = dayPay.overtimeMinutes;

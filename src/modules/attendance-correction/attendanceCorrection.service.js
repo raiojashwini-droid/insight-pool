@@ -13,6 +13,7 @@ const prisma = require('../../config/db');
 const { getIO } = require('../../socket/server');
 const { tzOffsetMinutes } = require('../../utils/orgTime');
 const { buildDayFlags } = require('../../utils/dayPay');
+const { loadRosterOffDays } = require('../../utils/rosterOff');
 const { loadHolidays } = require('../../utils/holidays');
 const attendanceLock = require('../attendance/attendanceLock.service');
 const { createAuditLog } = require('../../utils/audit.util');
@@ -70,7 +71,8 @@ const assertDayOpen = async (organizationId, employeeId, key, org) => {
         prisma.timeOff.findMany({ where: { organizationId, employeeId, status: 'APPROVED', startDate: { lte: dayDate(key) }, endDate: { gte: dayDate(key) } } }),
         loadHolidays(organizationId, dayDate(key), dayDate(key)),
     ]);
-    const flag = buildDayFlags({ leaves, holidays, startKey: key, endKey: key, workDays: org?.workDays }).get(key) || {};
+    const offDays = (await loadRosterOffDays(organizationId, [employeeId], key, key)).get(employeeId);
+    const flag = buildDayFlags({ leaves, holidays, startKey: key, endKey: key, workDays: org?.workDays, offDays }).get(key) || {};
     if (flag.holiday) throw fail('This day is a company holiday. Change it in the Holiday Calendar first.', 409);
     if (flag.leave || flag.unpaidLeave || flag.halfLeave) throw fail('This day has an approved leave. Change the leave first.', 409);
     if (flag.working === false) throw fail('This day is a weekly off. Change the weekly off first.', 409);

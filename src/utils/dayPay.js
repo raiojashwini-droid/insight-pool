@@ -186,9 +186,11 @@ const leaveDateKeys = (leaves = [], startKey, endKey, workDays) => {
  * Only days with something to say are in the map.
  *   leaves    TimeOff rows (only APPROVED count, only on working days)
  *   holidays  Holiday rows { date, isPaid } (only on working days: a holiday on a weekly off changes nothing)
+ *   offDays   optional Set of days that are a weekly off for this person (from the roster, see utils/rosterOff)
  */
-const buildDayFlags = ({ leaves = [], holidays = [], startKey, endKey, workDays }) => {
+const buildDayFlags = ({ leaves = [], holidays = [], startKey, endKey, workDays, offDays }) => {
     const working = workingWeekdays(workDays);
+    const isWorking = (key) => isWorkingDay(key, working) && !(offDays && offDays.has(key));
     const flags = new Map();
     const at = (key) => {
         if (!flags.has(key)) flags.set(key, {});
@@ -196,7 +198,7 @@ const buildDayFlags = ({ leaves = [], holidays = [], startKey, endKey, workDays 
     };
 
     for (let d = startKey; d <= endKey; d = addDays(d, 1)) {
-        if (!isWorkingDay(d, working)) at(d).working = false;
+        if (!isWorking(d)) at(d).working = false;
     }
 
     for (const leave of leaves) {
@@ -204,7 +206,7 @@ const buildDayFlags = ({ leaves = [], holidays = [], startKey, endKey, workDays 
         const from = keyOf(leave.startDate);
         const to = keyOf(leave.endDate);
         for (let d = from < startKey ? startKey : from; d <= to && d <= endKey; d = addDays(d, 1)) {
-            if (!isWorkingDay(d, working)) continue;
+            if (!isWorking(d)) continue;
             const paid = leave.isPaid !== false;
             if (leave.halfDay) at(d).halfLeave = paid ? 'PAID' : 'UNPAID';
             else if (paid) at(d).leave = true;
@@ -215,7 +217,7 @@ const buildDayFlags = ({ leaves = [], holidays = [], startKey, endKey, workDays 
     for (const holiday of holidays) {
         if (!holiday) continue;
         const d = keyOf(holiday.date);
-        if (d < startKey || d > endKey || !isWorkingDay(d, working)) continue;
+        if (d < startKey || d > endKey || !isWorking(d)) continue;
         at(d).holiday = holiday.isPaid === false ? 'UNPAID' : 'PAID';
     }
 

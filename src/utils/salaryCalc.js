@@ -67,15 +67,17 @@ const parseList = (value) => {
         .filter(item => item.name && item.amount > 0);
 };
 
-// How many days of the month the organization works (workDays like "Monday,Tuesday"; holidays are included)
-const workingDaysInMonth = (month, workDays) => {
+// How many days of the month the organization works (workDays like "Monday,Tuesday"; holidays are included).
+// offDays: optional Set of "YYYY-MM-DD" weekly offs of one person (from the roster); they are not counted.
+const workingDaysInMonth = (month, workDays, offDays) => {
     const [y, m] = String(month).split('-').map(Number);
     if (!y || !m) return 0;
     const working = workingWeekdays(workDays);
     const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
     let count = 0;
     for (let d = 1; d <= last; d++) {
-        if (isWorkingDay(`${month}-${String(d).padStart(2, '0')}`, working)) count++;
+        const key = `${month}-${String(d).padStart(2, '0')}`;
+        if (isWorkingDay(key, working) && !(offDays && offDays.has(key))) count++;
     }
     return count;
 };
