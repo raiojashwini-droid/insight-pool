@@ -364,7 +364,7 @@ const timesheetsService = {
             description: `${emp.fullName} submitted the timesheet for the week of ${new Date(weekStart).toISOString().slice(0, 10)} for approval.`,
             type: 'info',
             link: '/time-attendance',
-            metadata: { event: 'timesheet-submitted', timesheetId: currentPayload.timesheetId, employeeId }
+            metadata: { event: 'timesheet-submitted', audience: 'staff', timesheetId: currentPayload.timesheetId, employeeId }
         });
 
         return {

@@ -727,7 +727,7 @@ const handleIdleActivity = async (req, res) => {
                 await notifyIdleAlert({
                     organizationId,
                     employeeId,
-                    message: realInactivityMsg,
+                    message: `You have been inactive for ${actualIdleMinutes} ${actualIdleMinutes === 1 ? 'minute' : 'minutes'}.`,
                     alertId: alertRecord && alertRecord.id
                 });
 
@@ -791,26 +791,6 @@ const handleIdleActivity = async (req, res) => {
                         idleStartTime: parsedStartTime,
                         managerEmail: manager?.email || null,
                         timestamp: now
-                    });
-                    io.to(room).emit('alert:new', {
-                        id: alertRecord?.id || `idle-${Date.now()}`,
-                        employeeId,
-                        employeeName: employee.fullName,
-                        title: 'Employee Inactivity Alert',
-                        message: realInactivityMsg,
-                        severity: 'warning',
-                        ruleType: 'IDLE_TIMEOUT',
-                        trigger: `${actualIdleMinutes}_MIN_INACTIVITY`,
-                        idleDuration: parsedIdleDuration,
-                        createdAt: now
-                    });
-                    io.to(room).emit('admin:idle_alert', {
-                        employeeId,
-                        employeeName: employee.fullName,
-                        idleDuration: parsedIdleDuration,
-                        idleStartTime: parsedStartTime,
-                        lastActivityAt: employee.lastActiveAt || parsedStartTime,
-                        status: 'IDLE'
                     });
                 }
             }

@@ -299,9 +299,11 @@ class TasksService {
     async updateTaskStatus(id, status) {
         const existingTask = await prisma.task.findUnique({ where: { id } });
 
+        // Going back to work clears an earlier "Mark Done"
+        const backToWork = status === 'BACKLOG' || status === 'IN_OPERATIONS';
         const task = await prisma.task.update({
             where: { id },
-            data: { status },
+            data: { status, ...(backToWork ? { completedAt: null, completedById: null } : {}) },
         });
 
         if (existingTask && existingTask.status !== status) {
@@ -320,6 +322,20 @@ class TasksService {
         }
 
         return task;
+    }
+
+    /** Admin/manager bell: a task is waiting in Quality Assurance (employee does not see this one) */
+    async notifyTaskInReview(task) {
+        const who = task.employeeId
+            ? await prisma.employee.findUnique({ where: { id: task.employeeId }, select: { fullName: true } })
+            : null;
+        return notify(task.organizationId, {
+            title: 'Task ready for review',
+            description: `${who?.fullName || 'An employee'} moved "${task.name}" to Quality Assurance.`,
+            type: 'info',
+            link: '/tasks',
+            metadata: { event: 'task-qa', audience: 'staff', taskId: task.id, employeeId: task.employeeId }
+        });
     }
 
     /**
@@ -455,6 +471,12 @@ class TasksService {
 
         if (task.status === 'FINALIZED') {
             const err = new Error('Cannot track time on a finalized task');
+            err.statusCode = 400;
+            throw err;
+        }
+
+        if (task.status === 'QUALITY_ASSURANCE' && task.completedAt && userRole === 'EMPLOYEE') {
+            const err = new Error('This task is marked done and waiting for review. You can work on it again if it is sent back.');
             err.statusCode = 400;
             throw err;
         }

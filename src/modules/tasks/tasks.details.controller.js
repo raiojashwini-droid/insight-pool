@@ -30,5 +30,6 @@ module.exports = {
     setSubtaskDone: handle((req, user) => details.setSubtaskDone(req.params.id, req.params.subtaskId, user, req.body?.isDone)),
     deleteSubtask: handle((req, user) => details.deleteSubtask(req.params.id, req.params.subtaskId, user)),
     addComment: handle((req, user) => details.addComment(req.params.id, user, req.body?.message)),
+    markDone: handle((req, user) => details.markDone(req.params.id, user)),
     review: handle((req, user) => details.review(req.params.id, user, req.body?.decision, req.body?.message))
 };

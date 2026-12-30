@@ -424,6 +424,9 @@ model Task {
   phaseId            String?
   phase              Phase?               @relation(fields: [phaseId], references: [id], onDelete: SetNull)
   projectTimeEntries ProjectTimeEntry[]
+  // Set when the employee marks the task done in Quality Assurance; cleared if it goes back to work
+  completedAt        DateTime?
+  completedById      String?
 
   @@index([phaseId], map: "tasks_phaseId_fkey")
   @@index([employeeId], map: "tasks_employeeId_fkey")

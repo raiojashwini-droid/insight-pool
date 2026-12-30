@@ -24,7 +24,7 @@ const notifyAgentPending = async ({ organizationId, agentId, employeeId, employe
                 description: `${employeeName || 'An employee'} installed the desktop agent. Approve or reject it from the Agents page.`,
                 type: 'info',
                 link: '/admin/agents',
-                metadata: JSON.stringify({ event: 'agent-pending', key, agentId, employeeId })
+                metadata: JSON.stringify({ event: 'agent-pending', audience: 'staff', key, agentId, employeeId })
             }
         });
         emitToManagers(organizationId, 'notification:new', notification);
@@ -61,21 +61,21 @@ const notifyAgentDecision = async ({ organizationId, employeeId, status }) => {
     }
 };
 
-/** Admin/manager bell: employee went idle (persists the alert so it survives the 15s refresh). */
+/** Employee bell only: the employee who went idle. Rows marked event:idle are hidden from admin/manager. */
 const notifyIdleAlert = async ({ organizationId, employeeId, message, alertId }) => {
     try {
         const notification = await prisma.notification.create({
             data: {
                 organizationId,
-                title: 'Employee Inactivity Alert',
+                title: 'Inactivity detected',
                 description: message,
                 type: 'warning',
-                link: '/alerts',
                 targetUserId: employeeId,
                 metadata: JSON.stringify({ event: 'idle', alertId: alertId || null, employeeId })
             }
         });
-        emitToManagers(organizationId, 'notification:new', notification);
+        const io = getIO();
+        if (io) io.to(`employee_${employeeId}`).emit('notification:new', notification);
         return notification;
     } catch (e) {
         console.error('[AgentNotify] idle failed:', e.message);

@@ -8,18 +8,26 @@ const prisma = require('../../config/db');
  * - EMPLOYEE: Can only view and manage notifications targeting their own user/employee ID,
  *   or general broadcasts/announcements. Cannot see other employees' notifications.
  */
+// Rows with a marker in metadata are hidden from one side:
+//  - inactivity notices are only for the idle employee (admin/manager do not get them)
+//  - staff notices (agent waiting, timesheet submitted, task in QA) are only for admin/manager (employee does not get them)
+const hideMarker = (marker) => ({ OR: [{ metadata: null }, { NOT: { metadata: { contains: marker } } }] });
+const NOT_IDLE = hideMarker('"event":"idle"');
+const NOT_STAFF = hideMarker('"audience":"staff"');
+
 const getScopedNotificationWhere = async (organizationId, userContext = {}) => {
     const { role = 'ADMIN', userId, employeeId, teamId } = userContext;
     const currentRole = (role || 'ADMIN').toUpperCase();
 
     if (currentRole === 'ADMIN') {
-        return { organizationId };
+        return { organizationId, AND: [NOT_IDLE] };
     }
 
     if (currentRole === 'EMPLOYEE') {
         const myTargetIds = [userId, employeeId].filter(Boolean);
         return {
             organizationId,
+            AND: [NOT_STAFF],
             OR: [
                 ...(myTargetIds.length > 0 ? [{ targetUserId: { in: myTargetIds } }] : []),
                 {
@@ -94,6 +102,7 @@ const getScopedNotificationWhere = async (organizationId, userContext = {}) => {
 
         return {
             organizationId,
+            AND: [NOT_IDLE],
             OR: managerOrConditions
         };
     }

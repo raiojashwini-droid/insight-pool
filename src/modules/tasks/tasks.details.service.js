@@ -1,6 +1,7 @@
 const prisma = require('../../config/db');
 const { getIO } = require('../../socket/server');
 const tasksService = require('./tasks.service');
+const { notify: pushNotification } = require('../../utils/notify');
 
 const fail = (statusCode, message) => Object.assign(new Error(message), { statusCode });
 const isLead = (user) => ['ADMIN', 'MANAGER'].includes(user.role);
@@ -16,7 +17,7 @@ async function findVisibleTask(taskId, user) {
     }
     const task = await prisma.task.findFirst({
         where,
-        select: { id: true, status: true, organizationId: true }
+        select: { id: true, name: true, status: true, organizationId: true, employeeId: true, completedAt: true }
     });
     if (!task) throw fail(404, 'Task not found');
     return task;
@@ -118,6 +119,27 @@ class TaskDetailsService {
         notify(task);
     }
 
+    /** The employee confirms the work is finished. The admin/manager is told, and the timer stops. */
+    async markDone(taskId, user) {
+        if (user.role !== 'EMPLOYEE') throw fail(403, 'Only the assigned employee can mark a task done');
+        const task = await findVisibleTask(taskId, user);
+        if (task.status !== 'QUALITY_ASSURANCE') throw fail(400, 'Move the task to Quality Assurance first');
+        if (task.completedAt) throw fail(400, 'This task is already marked done');
+
+        await prisma.task.update({ where: { id: taskId }, data: { completedAt: new Date(), completedById: user.employeeId } });
+        await tasksService.stopTimersForTask(taskId);
+
+        const who = await prisma.employee.findUnique({ where: { id: user.employeeId }, select: { fullName: true } });
+        await pushNotification(task.organizationId, {
+            title: 'Task completed',
+            description: `${who?.fullName || 'An employee'} marked "${task.name}" as done. It is waiting for your review.`,
+            type: 'success',
+            link: '/tasks',
+            metadata: { event: 'task-done', audience: 'staff', taskId, employeeId: task.employeeId }
+        });
+        notify(task);
+    }
+
     /** Approve or send back a task that is waiting in Quality Assurance */
     async review(taskId, user, decision, message) {
         if (!isLead(user)) throw fail(403, 'Only admins and managers can review tasks');
@@ -130,6 +152,18 @@ class TaskDetailsService {
         if (note) await addCommentTo(task, user, note);
 
         await tasksService.updateTaskStatus(taskId, decision === 'approve' ? 'FINALIZED' : 'IN_OPERATIONS');
+
+        if (task.employeeId) {
+            const approved = decision === 'approve';
+            await pushNotification(task.organizationId, {
+                title: approved ? 'Task approved' : 'Task sent back',
+                description: approved ? `"${task.name}" was approved and finalized.` : `"${task.name}" was sent back: ${note}`,
+                type: approved ? 'success' : 'warning',
+                link: '/tasks',
+                targetUserId: task.employeeId,
+                metadata: { event: approved ? 'task-approved' : 'task-rejected', taskId, employeeId: task.employeeId }
+            });
+        }
     }
 }
 

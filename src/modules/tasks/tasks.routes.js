@@ -22,6 +22,7 @@ router.post('/:id/subtasks', roleMiddleware(['ADMIN', 'MANAGER']), access({ id: 
 router.patch('/:id/subtasks/:subtaskId', access({ id: 'task' }), detailsController.setSubtaskDone);
 router.delete('/:id/subtasks/:subtaskId', roleMiddleware(['ADMIN', 'MANAGER']), access({ id: 'task' }), detailsController.deleteSubtask);
 router.post('/:id/comments', access({ id: 'task' }), detailsController.addComment);
+router.post('/:id/mark-done', access({ id: 'task' }), detailsController.markDone);
 router.post('/:id/review', roleMiddleware(['ADMIN', 'MANAGER']), access({ id: 'task' }), detailsController.review);
 
 router.post('/', roleMiddleware(['ADMIN', 'MANAGER']), access(), tasksController.createTask);

@@ -126,7 +126,11 @@ class TasksController {
                 return errorResponse(res, 'You cannot update task status', 403);
             }
 
+            const before = status === 'QUALITY_ASSURANCE' ? await require('../../config/db').task.findUnique({ where: { id }, select: { status: true } }) : null;
             const task = await tasksService.updateTaskStatus(id, status);
+            if (status === 'QUALITY_ASSURANCE' && before && before.status !== 'QUALITY_ASSURANCE') {
+                await tasksService.notifyTaskInReview(task);
+            }
             return successResponse(res, task, 'Task status updated successfully');
         } catch (error) {
             return errorResponse(res, error.message, error.statusCode || 500);
