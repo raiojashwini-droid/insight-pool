@@ -14,9 +14,10 @@
  */
 const prisma = require('../../config/db');
 const { tzOffsetMinutes } = require('../../utils/orgTime');
-const { cleanRules } = require('../../utils/dayPay');
+const { cleanRules, dayRateOf } = require('../../utils/dayPay');
 const { effectiveStructure } = require('../../utils/monthlyPay');
 const { workingDaysInMonth, monthlyGrossOf } = require('../../utils/salaryCalc');
+const { loadRosterOffDays } = require('../../utils/rosterOff');
 
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 const keyOf = (value) => new Date(value).toISOString().slice(0, 10);
@@ -60,30 +61,39 @@ const load = async (organizationId, range, projectId) => {
     });
     const waiting = await prisma.projectTimeEntry.findMany({
         where: {
-            organizationId, status: 'SUBMITTED', projectId: projectId || { not: null },
+            organizationId, status: { in: ['SUBMITTED', 'DRAFT'] }, projectId: projectId || { not: null },
             date: { gte: new Date(`${from}T00:00:00Z`), lte: new Date(`${to}T00:00:00Z`) },
         },
-        select: { duration: true },
+        select: { duration: true, status: true },
     });
 
     const personIds = [...new Set(rows.map((r) => r.employeeId))];
     const people = personIds.length ? await prisma.employee.findMany({
         where: { organizationId, id: { in: personIds } },
-        select: { id: true, fullName: true, dailyRate: true, payRateType: true, salaryStructures: true },
+        select: { id: true, fullName: true, dailyRate: true, hourlyRate: true, payRateType: true, salaryStructures: true },
     }) : [];
     const personOf = new Map(people.map((p) => [p.id, p]));
     const fullDayHours = cleanRules(org.payrollSetting).fullDayMinutes / 60;
+
+    // Weekly offs from the roster of everyone with time, from their first time entry to the end date
+    let offBy = new Map();
+    if (people.length) {
+        const first = rows.reduce((min, r) => { const k = keyOf(r.date); return !min || k < min ? k : min; }, null);
+        const lastDay = new Date(Date.UTC(Number(to.slice(0, 4)), Number(to.slice(5, 7)), 0)).getUTCDate();
+        offBy = await loadRosterOffDays(organizationId, people.map((p) => p.id), `${first.slice(0, 7)}-01`, `${to.slice(0, 7)}-${String(lastDay).padStart(2, '0')}`);
+    }
 
     // Hourly cost of a person in a month (cached)
     const costCache = new Map();
     const hourlyCost = (person, month) => {
         const cacheKey = `${person.id}|${month}`;
         if (costCache.has(cacheKey)) return costCache.get(cacheKey);
-        let perDay = Number(person.dailyRate) || 0;
+        let perDay = dayRateOf(person, org.payrollSetting);
         if (person.payRateType === 'MONTHLY') {
             const structure = effectiveStructure(person.salaryStructures || [], lastDayOf(month));
             if (structure) {
-                const days = workingDaysInMonth(month, org.workDays);
+                // The weekly offs of this person: the roster decides a rostered week, the organization the other weeks (as in payroll)
+                const days = workingDaysInMonth(month, org.workDays, offBy.get(person.id));
                 perDay = days > 0 ? monthlyGrossOf(structure) / days : 0;
             }
         }
@@ -104,8 +114,10 @@ const load = async (organizationId, range, projectId) => {
             minutes, billable: !!row.billable, cost: (minutes / 60) * perHour, inRange: date >= from,
         };
     });
-    const waitingMinutes = waiting.reduce((sum, r) => sum + minutesOf(r.duration), 0);
-    return { org, entries, personOf, noRate: [...noRate.values()].sort(), waitingMinutes };
+    // Time not yet counted: submitted (waits for approval) and draft (not even submitted)
+    const waitingMinutes = waiting.filter((r) => r.status === 'SUBMITTED').reduce((sum, r) => sum + minutesOf(r.duration), 0);
+    const draftMinutes = waiting.filter((r) => r.status === 'DRAFT').reduce((sum, r) => sum + minutesOf(r.duration), 0);
+    return { org, entries, personOf, noRate: [...noRate.values()].sort(), waitingMinutes, draftMinutes };
 };
 
 const emptyTotals = () => ({ trackedMinutes: 0, billableMinutes: 0, billableValue: 0, labourCost: 0 });
@@ -134,7 +146,7 @@ const pct = (part, whole) => (whole > 0 ? Math.round((part / whole) * 1000) / 10
 /** Every project with approved time in the dates, and the totals */
 const summary = async (organizationId, query = {}) => {
     const range = await rangeOf(organizationId, query);
-    const { org, entries, noRate, waitingMinutes } = await load(organizationId, range);
+    const { org, entries, noRate, waitingMinutes, draftMinutes } = await load(organizationId, range);
     const projectIds = [...new Set(entries.map((e) => e.projectId))];
     const projects = projectIds.length ? await prisma.project.findMany({
         where: { organizationId, id: { in: projectIds } },
@@ -170,6 +182,7 @@ const summary = async (organizationId, query = {}) => {
         from: range.from, to: range.to, currency: org.currency || 'INR',
         totals: finish(total), projects: rows,
         waitingApprovalHours: hoursOf(waitingMinutes),
+        draftHours: hoursOf(draftMinutes),
         peopleWithoutRate: noRate,
     };
 };
@@ -183,7 +196,7 @@ const project = async (organizationId, projectId, query = {}) => {
         select: { id: true, name: true, billableRate: true, budget: true },
     });
     if (!found) throw fail('Project not found', 404);
-    const { org, entries, personOf, noRate, waitingMinutes } = await load(organizationId, range, projectId);
+    const { org, entries, personOf, noRate, waitingMinutes, draftMinutes } = await load(organizationId, range, projectId);
     const phases = await prisma.phase.findMany({
         where: { organizationId, projectId },
         select: { id: true, name: true, plannedHours: true, sortOrder: true },
@@ -223,7 +236,7 @@ const project = async (organizationId, projectId, query = {}) => {
         from: range.from, to: range.to, currency: org.currency || 'INR',
         project: { id: found.id, name: found.name, billRate: rate, costBudget: found.budget || 0, budgetUsedPct: pct(allCost, found.budget || 0) },
         totals: finish(all), phases: phaseRows, people: peopleRows,
-        waitingApprovalHours: hoursOf(waitingMinutes), peopleWithoutRate: noRate,
+        waitingApprovalHours: hoursOf(waitingMinutes), draftHours: hoursOf(draftMinutes), peopleWithoutRate: noRate,
     };
 };
 

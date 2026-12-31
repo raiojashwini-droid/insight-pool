@@ -1,12 +1,12 @@
 const prisma = require('../../config/db');
 const { mergeIntervals, subtractIntervals } = require('../../utils/timesheetCalc');
 const { sendMail } = require('../../utils/email.service');
-const { calculateDayPay, cleanRules: cleanDayRules, dailyMinutesInRange, buildDayFlags } = require('../../utils/dayPay');
+const { calculateDayPay, cleanRules: cleanDayRules, dayRateOf, dailyMinutesInRange, buildDayFlags } = require('../../utils/dayPay');
 const { loadHolidays } = require('../../utils/holidays');
 const { formatMoney } = require('../../utils/money');
 const { getOrgCurrency } = require('../../utils/orgCurrency');
 const { tzOffsetMinutes } = require('../../utils/orgTime');
-const { workingDaysInMonth } = require('../../utils/salaryCalc');
+const { workingDaysInMonth, monthlyGrossOf } = require('../../utils/salaryCalc');
 const { monthlyPayForRange } = require('../../utils/monthlyPay');
 const { loadRosterOffDays } = require('../../utils/rosterOff');
 const attendanceLock = require('../attendance/attendanceLock.service');
@@ -27,7 +27,7 @@ const payForPeriod = (emp, start, end, now, offsetMinutes = 0, workDays, holiday
         offsetMinutes,
         dayFlags: buildDayFlags({ leaves: emp.timeOffs || [], holidays, startKey: dayKey(start), endKey: dayKey(end), workDays, offDays })
     }),
-    emp.dailyRate,
+    dayRateOf(emp, rules),
     rules
 );
 
@@ -50,8 +50,8 @@ const monthlyPayFor = (emp, org, start, end, now, offsetMinutes, holidays, saved
         const counts = saved.get(`${emp.id}|${month}`);
         const last = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0)).getUTCDate();
         if (counts && startKey === `${month}-01` && endKey === `${month}-${String(last).padStart(2, '0')}`) {
-            const rate = Number(emp.dailyRate) || 0;
             const day = cleanDayRules(org && org.payrollSetting);
+            const rate = dayRateOf(emp, org && org.payrollSetting);
             const overtimePay = day.overtimeEnabled ? Math.round(((counts.overtimeMinutes || 0) / 60) * (rate / (day.fullDayMinutes / 60)) * day.overtimeMultiplier * 100) / 100 : 0;
             return { ...counts, overtimePay, totalPay: Math.round(((counts.payableDays || 0) * rate + overtimePay) * 100) / 100, dailyRate: rate };
         }
@@ -246,10 +246,9 @@ const getPayrollSummary = async (organizationId, params = {}, requester = { role
     const avgRate = employees.length > 0
         ? employees.reduce((acc, e) => {
             const structure = (e.payRateType === 'MONTHLY') ? (e.salaryStructures || [])[0] : null;
-            if (!structure) return acc + (e.dailyRate || 0);
-            const days = workingDaysInMonth(dayKey(end).slice(0, 7), org && org.workDays) || 1;
-            const gross = (structure.basic || 0) + (structure.hra || 0) + (structure.conveyance || 0) + (structure.medical || 0) + (structure.specialAllowance || 0);
-            return acc + gross / days;
+            if (!structure) return acc + dayRateOf(e, org && org.payrollSetting);
+            const days = workingDaysInMonth(dayKey(end).slice(0, 7), org && org.workDays, offBy.get(e.id)) || 1;
+            return acc + monthlyGrossOf(structure) / days;
         }, 0) / employees.length
         : 0;
 
@@ -308,6 +307,8 @@ const getPayrollSummary = async (organizationId, params = {}, requester = { role
         totalHours: Math.round(totalHours * 100) / 100,
         approvedHours: Math.round(approvedHours * 100) / 100,
         avgDailyRate: Math.round(avgRate * 10) / 10,
+        // The average pay of one hour: the average day pay / the hours of a full day (Payroll Rules)
+        avgHourlyRate: Math.round((avgRate / (cleanDayRules(org && org.payrollSetting).fullDayMinutes / 60)) * 100) / 100,
         staffCount: employees.length,
         trend: computedTrend,
         avgRateTrend: 0,
@@ -490,13 +491,15 @@ const getPayrollRecords = async (organizationId, startDate, endDate, params = {}
             workingDays: workingDaysInMonth(monthKey, org && org.workDays, offBy.get(emp.id)),
             employeeId: emp.id,
             dailyRate: effectiveDailyRate,
+            // One hour of pay: the day rate / the hours of a full day (the Payroll Rules)
+            hourlyRate: Math.round((effectiveDailyRate / ((dayPay.rules.fullDayMinutes || 480) / 60)) * 100) / 100,
             // A monthly person shows the same day counts the salary was calculated from (saved ones for a locked month)
             fullDays: monthly ? monthly.counts.fullDays : dayPay.fullDays,
             halfDays: monthly ? monthly.counts.halfDays : dayPay.halfDays,
             leaveDays: monthly ? monthly.counts.leaveDays : dayPay.leaveDays,
             unpaidLeaveDays: monthly ? monthly.counts.unpaidLeaveDays : dayPay.unpaidLeaveDays,
             holidayDays: monthly ? monthly.counts.holidayDays : dayPay.holidayDays,
-            payableDays: monthly ? monthly.counts.payableDays : dayPay.payableDays,
+            payableDays: Math.round((monthly ? monthly.counts.payableDays : dayPay.payableDays) * 100) / 100,
             overtimeHours: Math.round(((monthly ? monthly.counts.overtimeMinutes : dayPay.overtimeMinutes) / 60) * 100) / 100,
             overtimePay: monthly ? monthly.overtimePay : dayPay.overtimePay,
             payType: monthly ? 'MONTHLY' : 'DAILY',
@@ -585,7 +588,7 @@ const emailPayslip = async (organizationId, payload, requester = { role: 'ADMIN'
     }
     const {
         period = 'Current Period', totalHours = 0, workingDays = 0, payableDays = 0, fullDays = 0, halfDays = 0,
-        leaveDays = 0, dailyRate = 0, grossPay = 0, deductions = 0, netPay = 0, particulars = [], status = 'Pending'
+        leaveDays = 0, dailyRate = 0, hourlyRate = 0, grossPay = 0, deductions = 0, netPay = 0, particulars = [], status = 'Pending'
     } = slip;
 
     const currency = await getOrgCurrency(organizationId);
@@ -662,9 +665,9 @@ const emailPayslip = async (organizationId, payload, requester = { role: 'ADMIN'
                         </td>
                         <td style="padding:10px 12px;width:50%;vertical-align:top;">
                             <div><strong>Pay Period:</strong> ${esc(period)}</div>
-                            <div style="margin-top:4px;"><strong>Daily Rate:</strong> ${fmt(dailyRate)}/day</div>
+                            <div style="margin-top:4px;"><strong>Rate:</strong> ${fmt(dailyRate)}/day &middot; ${fmt(hourlyRate)}/hour</div>
                             <div style="margin-top:4px;"><strong>Paid Days:</strong> ${payableDays}${workingDays ? ` / ${workingDays}` : ''} (${totalHours}h)</div>
-                            <div style="margin-top:4px;"><strong>Full / Half / Leave:</strong> ${fullDays} / ${halfDays} / ${leaveDays}</div>
+                            <div style="margin-top:4px;"><strong>Full / Part-day / Leave:</strong> ${fullDays} / ${halfDays} / ${leaveDays}</div>
                         </td>
                     </tr>
                 </table>

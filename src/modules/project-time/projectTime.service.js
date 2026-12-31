@@ -13,6 +13,7 @@ const { createAuditLog } = require('../../utils/audit.util');
 const { hourlyCostOf } = require('../../utils/hourlyCost');
 const { getIO } = require('../../socket/server');
 const { mondayOf, addDays } = require('../../utils/timesheetCalc');
+const { daysOverLogin } = require('../../utils/projectTimeCheck');
 
 const DAY_SECONDS = 24 * 3600;
 const MAX_LIST_DAYS = 93;
@@ -21,11 +22,11 @@ const fail = (message, statusCode = 400) => Object.assign(new Error(message), { 
 const dayDate = (key) => new Date(`${key}T00:00:00Z`);
 const keyOf = (value) => new Date(value).toISOString().slice(0, 10);
 
+const timeZoneOf = async (organizationId) =>
+    (await prisma.organization.findUnique({ where: { id: organizationId }, select: { timeZone: true } }))?.timeZone;
+
 /** Today's date in the organization time zone */
-const todayOf = async (organizationId) => {
-    const org = await prisma.organization.findUnique({ where: { id: organizationId }, select: { timeZone: true } });
-    return keyOf(Date.now() + tzOffsetMinutes(org?.timeZone) * 60000);
-};
+const todayOf = async (organizationId) => keyOf(Date.now() + tzOffsetMinutes(await timeZoneOf(organizationId)) * 60000);
 
 const include = {
     employee: { select: { id: true, fullName: true } },
@@ -41,12 +42,38 @@ const isOpen = (user, row) => canChange(user, row.employeeId)
 const minutesOf = (row) => Math.round(row.duration / 60);
 const sumMinutes = (rows) => rows.reduce((total, row) => total + minutesOf(row), 0);
 
-const present = (row, user) => ({
+/** Timer and agent time is a record of real work and stays; a row of 0 minutes is not work and may go */
+const isRemovable = (row) => row.source === 'MANUAL' || minutesOf(row) === 0;
+
+/** Minutes between start and end that are not in the time: idle time of a timer, short gaps of agent time */
+const deductedMinutesOf = (row) => (row.startTime && row.endTime
+    ? Math.max(0, Math.round(((new Date(row.endTime) - new Date(row.startTime)) / 1000 - row.duration) / 60))
+    : 0);
+
+/**
+ * Start and end on the clock of the organization, and what was taken off, so that a person can check the time.
+ * null for hand-typed time. The seconds are given only when the minutes alone would not add up.
+ */
+const clockOf = (row, timeZone) => {
+    if (!row.startTime || !row.endTime) return null;
+    const [start, end] = [row.startTime, row.endTime].map((value) => {
+        const at = new Date(value);
+        return new Date(at.getTime() + tzOffsetMinutes(timeZone, at) * 60000).toISOString().slice(11, 19);
+    });
+    const deductedMinutes = deductedMinutesOf(row);
+    const minuteOfDay = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
+    const shown = (minuteOfDay(end) - minuteOfDay(start) + 1440) % 1440;
+    const length = shown === minutesOf(row) + deductedMinutes ? 5 : 8;
+    return { start: start.slice(0, length), end: end.slice(0, length), deductedMinutes };
+};
+
+const present = (row, user, timeZone) => ({
     id: row.id,
     date: keyOf(row.date),
     minutes: minutesOf(row),
     startTime: row.startTime,
     endTime: row.endTime,
+    clock: clockOf(row, timeZone),
     description: row.description || '',
     billable: row.billable,
     source: row.source,
@@ -58,7 +85,7 @@ const present = (row, user) => ({
     phase: row.phase,
     task: row.task,
     canEdit: isOpen(user, row),
-    canDelete: row.source === 'MANUAL' && isOpen(user, row),
+    canDelete: isRemovable(row) && isOpen(user, row),
 });
 
 const canChange = (user, employeeId) => user.role === 'ADMIN' || (Boolean(user.employeeId) && user.employeeId === employeeId);
@@ -191,9 +218,14 @@ const list = async (organizationId, user, { from, to, employeeId, projectId }) =
     }
 
     const rows = await prisma.projectTimeEntry.findMany({ where, include, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }] });
-    const entries = rows.map((row) => present(row, user));
+    const timeZone = await timeZoneOf(organizationId);
+    const entries = rows.map((row) => present(row, user, timeZone));
+    // Days with more project time than login time (a warning only; it never blocks anything)
+    let loginWarnings = [];
+    try { loginWarnings = await daysOverLogin(organizationId, rows); } catch { loginWarnings = []; }
     return {
         entries,
+        loginWarnings,
         totalMinutes: sumMinutes(rows),
         billableMinutes: sumMinutes(rows.filter((r) => r.billable)),
         approvedMinutes: sumMinutes(rows.filter((r) => r.status === 'APPROVED')),
@@ -241,13 +273,13 @@ const update = async (organizationId, user, id, parse, ipAddress) => {
 
     const entry = await whileUnchanged(existing, (where) => prisma.projectTimeEntry.update({ where, data, include }));
     await audit(organizationId, user, 'Project time changed', entry, ipAddress);
-    return present(entry, user);
+    return present(entry, user, await timeZoneOf(organizationId));
 };
 
 const remove = async (organizationId, user, id, ipAddress) => {
     const entry = await loadEntry(organizationId, user, id);
-    if (entry.source !== 'MANUAL') throw fail('Timer and agent time cannot be deleted');
-    await whileUnchanged(entry, (where) => prisma.projectTimeEntry.delete({ where }));
+    if (!isRemovable(entry)) throw fail('Timer and agent time cannot be deleted');
+    await whileUnchanged(entry, (where) => prisma.projectTimeEntry.delete({ where: { ...where, duration: entry.duration } })); // agent time may have grown
     await audit(organizationId, user, 'Project time deleted', entry, ipAddress);
     return { id };
 };
@@ -300,16 +332,17 @@ const submitWeek = async (organizationId, user, { employeeId: requestedId, weekS
 const listApprovals = async (organizationId) => {
     const rows = await prisma.projectTimeEntry.findMany({
         where: { organizationId, status: 'SUBMITTED' },
-        select: { employeeId: true, date: true, duration: true, billable: true, employee: { select: { id: true, fullName: true } } },
+        select: { employeeId: true, date: true, startTime: true, endTime: true, source: true, duration: true, billable: true, employee: { select: { id: true, fullName: true } } },
     });
     const weeks = new Map();
     for (const row of rows) {
         const weekStart = mondayOf(keyOf(row.date));
         const key = `${weekStart}|${row.employeeId}`;
-        const week = weeks.get(key) || { key, weekStart, employee: row.employee, entries: 0, totalMinutes: 0, billableMinutes: 0 };
+        const week = weeks.get(key) || { key, weekStart, employee: row.employee, entries: 0, totalMinutes: 0, billableMinutes: 0, idleMinutes: 0 };
         week.entries += 1;
         week.totalMinutes += minutesOf(row);
         if (row.billable) week.billableMinutes += minutesOf(row);
+        if (row.source === 'TIMER') week.idleMinutes += deductedMinutesOf(row);
         weeks.set(key, week);
     }
     return [...weeks.values()].sort((a, b) => a.key.localeCompare(b.key));

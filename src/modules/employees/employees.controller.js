@@ -83,6 +83,7 @@ const getEmployees = async (req, res, next) => {
                 teamId: emp.teamId,
                 computerType: emp.computerType,
                 hourlyRate: emp.hourlyRate,
+                payRateType: emp.payRateType,
                 dailyRate: emp.dailyRate,
                 shiftStartTime: emp.shiftStartTime || '',
                 shiftEndTime: emp.shiftEndTime || '',

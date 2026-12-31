@@ -146,7 +146,7 @@ const TOOLS = [
                 chart: {
                     title: `Productivity % (${period(range)})`,
                     unit: '%',
-                    items: rows.slice(0, 10).map(r => ({ name: r.name, value: r.productivityPercent }))
+                    items: rows.filter(r => r.productivityPercent !== null).slice(0, 10).map(r => ({ name: r.name, value: r.productivityPercent }))
                 }
             };
         }
@@ -236,11 +236,11 @@ const TOOLS = [
     {
         name: 'get_pay_and_budgets',
         flag: 'allowPayroll',
-        description: "Pay of employees (a daily rate, or the gross monthly salary for monthly-paid people) and budgets and daily billing rates of projects. All amounts are in the organization's currency, named in the currency field.",
+        description: "Pay of employees (an hourly rate, an old daily rate, or the gross monthly salary for monthly-paid people) and budgets and daily billing rates of projects. All amounts are in the organization's currency, named in the currency field.",
         parameters: {},
         run: async (organizationId) => {
             const [people, projects] = await Promise.all([
-                prisma.employee.findMany({ where: { organizationId }, select: { id: true, fullName: true, dailyRate: true, payRateType: true } }),
+                prisma.employee.findMany({ where: { organizationId }, select: { id: true, fullName: true, dailyRate: true, hourlyRate: true, payRateType: true } }),
                 prisma.project.findMany({ where: { organizationId }, select: { name: true, budget: true, billableRate: true } })
             ]);
             // Monthly-paid people: show the gross monthly salary of the structure in force today (totals only, no deduction details)
@@ -258,7 +258,9 @@ const TOOLS = [
             }
             const employees = people.map(p => monthly.has(p.id)
                 ? { fullName: p.fullName, payType: 'MONTHLY', monthlyGrossSalary: monthly.get(p.id) }
-                : { fullName: p.fullName, payType: 'DAILY', dailyRate: p.dailyRate });
+                : (p.dailyRate > 0 || !(p.hourlyRate > 0))
+                    ? { fullName: p.fullName, payType: 'DAILY', dailyRate: p.dailyRate }
+                    : { fullName: p.fullName, payType: 'HOURLY', hourlyRate: p.hourlyRate });
             return { data: { currency: await getOrgCurrency(organizationId), employees, projects } };
         }
     },

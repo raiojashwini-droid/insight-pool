@@ -8,6 +8,7 @@ const { createAuditLog } = require('../../utils/audit.util');
 const { getOrgCurrency } = require('../../utils/orgCurrency');
 const { cleanRules, parseList, monthlyGrossOf, DEFAULT_RULES } = require('../../utils/salaryCalc');
 const payrollService = require('../payroll/payroll.service');
+const { rateOf } = require('../../utils/hourlyCost');
 
 const fail = (message, statusCode) => {
     const err = new Error(message);
@@ -63,7 +64,7 @@ const shapeStructure = (row) => ({
 const findPerson = async (organizationId, employeeId) => {
     const person = await prisma.employee.findFirst({
         where: { id: employeeId, organizationId },
-        select: { id: true, fullName: true, role: true, payRateType: true, dailyRate: true, status: true }
+        select: { id: true, fullName: true, role: true, payRateType: true, dailyRate: true, hourlyRate: true, status: true }
     });
     if (!person) throw fail('Employee not found', 404);
     if (person.role === 'ADMIN') throw fail('Salary is set for employees and managers only', 400);
@@ -110,7 +111,10 @@ const salaryService = {
             employee: { id: person.id, fullName: person.fullName, role: person.role },
             payRateType: person.payRateType || 'DAILY',
             dailyRate: person.dailyRate,
+            hourlyRate: person.hourlyRate,
             currency: await getOrgCurrency(organizationId),
+            // The pay of one day and one hour this month (the roster decides a rostered week, the organization the other weeks)
+            currentRate: await rateOf(organizationId, employeeId, today),
             current,
             upcoming: history.filter(h => h.effectiveFrom > today),
             history

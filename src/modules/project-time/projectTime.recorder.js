@@ -1,6 +1,6 @@
 /**
  * Saves timer and agent time in project_time_entries.
- *   Timer: one entry per day when the timer stops, without the idle time.
+ *   Timer: one entry per day when the timer stops, without the idle time. Less than a minute of work is not saved.
  *   Agent: one growing entry while the same project stays open. Nothing is saved while a timer runs, so a minute counts once.
  */
 const prisma = require('../../config/db');
@@ -9,6 +9,7 @@ const { ownProjects } = require('./projectTime.service');
 
 const MINUTE = 60 * 1000;
 const DAY = 24 * 60 * MINUTE;
+const MIN_TIMER_SECONDS = 60; // a shorter timer was started by mistake
 const MAX_GAP = 3 * MINUTE; // a longer pause starts a new agent entry
 
 const timeZoneOf = async (organizationId, client) => (await client.organization.findUnique({
@@ -40,32 +41,41 @@ const idlePeriods = async (employeeId, start, end, client) => {
     return periods;
 };
 
-/** Call it in the transaction that stops the timer. `timer` is the task_time_logs row. */
+/**
+ * Call it in the transaction that stops the timer. `timer` is the task_time_logs row.
+ * Returns the seconds that were saved: 0 when the work was shorter than a minute.
+ */
 const recordTimer = async (timer, endTime, client = prisma) => {
     const start = new Date(timer.startTime).getTime();
     const end = new Date(endTime).getTime();
-    if (!(end > start)) return;
+    if (!(end > start)) return 0;
     const task = await client.task.findUnique({ where: { id: timer.taskId }, select: { projectId: true, phaseId: true } });
-    if (!task) return;
+    if (!task) return 0;
 
     const timeZone = await timeZoneOf(timer.organizationId, client);
     const idle = await idlePeriods(timer.employeeId, start, end, client);
+    const parts = [];
     for (let from = start; from < end;) {
         const day = dayOf(from, timeZone);
         const to = Math.min(day.end, end);
         const away = idle.reduce((sum, p) => sum + Math.max(0, Math.min(p.to, to) - Math.max(p.from, from)), 0);
         const duration = Math.floor((to - from - away) / 1000);
-        if (duration > 0) {
-            await client.projectTimeEntry.create({
-                data: {
-                    organizationId: timer.organizationId, employeeId: timer.employeeId,
-                    projectId: task.projectId, phaseId: task.phaseId || null, taskId: timer.taskId,
-                    date: day.date, startTime: new Date(from), endTime: new Date(to), duration, source: 'TIMER',
-                },
-            });
-        }
+        // A few seconds before or after midnight would be a row of 0 minutes
+        if (Math.round(duration / 60) > 0) parts.push({ date: day.date, startTime: new Date(from), endTime: new Date(to), duration });
         from = to;
     }
+    const worked = parts.reduce((sum, part) => sum + part.duration, 0);
+    if (worked < MIN_TIMER_SECONDS) return 0;
+    for (const part of parts) {
+        await client.projectTimeEntry.create({
+            data: {
+                organizationId: timer.organizationId, employeeId: timer.employeeId,
+                projectId: task.projectId, phaseId: task.phaseId || null, taskId: timer.taskId,
+                ...part, source: 'TIMER',
+            },
+        });
+    }
+    return worked;
 };
 
 /**

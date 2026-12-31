@@ -166,7 +166,7 @@ const computeCellWarnings = ({ employeeId, date, holidaySet, leaveList, activeWo
     );
     if (onLeave) warnings.push('leave');
     if (holidaySet.has(date)) warnings.push('holiday');
-    if (isWeeklyOffDay(date, activeWorkDaysSet)) warnings.push('weekly-off');
+    // No weekly-off warning: a shift on an organization off day makes that week a rostered week, where the roster alone decides the offs
     return warnings;
 };
 

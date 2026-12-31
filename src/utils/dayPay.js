@@ -1,11 +1,13 @@
 /**
- * Pay by the day, in rupees.
+ * Pay by the hour, shown in days.
  *
  * A day's worked time is its net minutes: clocked time and manual time with
  * breaks taken out (the "minutes" of each entry from buildDailyBreakdown).
- *   full day: at least FULL_DAY_MINUTES  -> pays 1 day
- *   half day: at least HALF_DAY_MINUTES  -> pays 0.5 day
- *   less than that                       -> pays nothing
+ * Pay follows the hours worked: worked minutes / full day minutes, at most 1 day
+ *   a full day or more   -> pays 1 day
+ *   less than a full day -> pays that part of a day (5 of 8 hours = 0.625 day)
+ *   no time              -> pays nothing
+ * (The half day setting no longer decides the pay.)
  * Overtime: the net minutes beyond a full day (on any day) are paid by the hour, at the daily rate
  * divided by the hours of a full day, times the overtime multiplier (1.5 by default).
  * The day itself still pays at most one day.
@@ -42,19 +44,25 @@ const cleanRules = (given) => {
     return { fullDayMinutes: full, halfDayMinutes: Math.min(half, full), overtimeMultiplier: multiplier, overtimeEnabled };
 };
 
-// 1 = full day, 0.5 = half day, 0 = not paid
+// The part of a day that is paid for the worked minutes: 0 to 1 (pay follows the hours, 5 of 8 hours = 0.625)
 const dayValue = (minutes, rules) => {
-    const { fullDayMinutes, halfDayMinutes } = cleanRules(rules);
-    const worked = toMinutes(minutes);
-    if (worked >= fullDayMinutes) return 1;
-    if (worked >= halfDayMinutes) return 0.5;
-    return 0;
+    const { fullDayMinutes } = cleanRules(rules);
+    return Math.min(1, toMinutes(minutes) / fullDayMinutes);
 };
 
 const roundMoney = (amount) => Math.round(amount * 100) / 100;
 
-// What a worked day is called: full, half or nothing (absent)
-const workedStatus = (worked) => (worked === 1 ? 'FULL' : worked === 0.5 ? 'HALF' : 'ABSENT');
+// What one full day pays a person who has no monthly salary: the day rate that was saved (old data), or else
+// the hourly rate x the hours of a full day (the Payroll Rules). 0 when no rate is set.
+const dayRateOf = (employee, rules) => {
+    const day = Number(employee && employee.dailyRate);
+    if (day > 0) return day;
+    const hour = Number(employee && employee.hourlyRate);
+    return hour > 0 ? (hour * cleanRules(rules).fullDayMinutes) / 60 : 0;
+};
+
+// What a worked day is called: full, part of a day (HALF) or nothing (absent)
+const workedStatus = (worked) => (worked >= 1 ? 'FULL' : worked > 0 ? 'HALF' : 'ABSENT');
 
 /**
  * Value (0 to 1) and status of one day.
@@ -159,6 +167,16 @@ const workingWeekdays = (workDays) => new Set(
 
 const isWorkingDay = (key, working) => working.has(WEEKDAY_NAMES[new Date(key + 'T00:00:00Z').getUTCDay()]);
 
+/**
+ * Is this day a working day of ONE person? Only one source decides each week:
+ *   a day in a rostered week (offDays.rostered, from utils/rosterOff): working unless the roster left it without a shift
+ *   any other day: the organization's working weekdays (and a plain Set of off days still counts as off)
+ */
+const isWorkingFor = (key, working, offDays) => {
+    if (offDays && offDays.rostered && offDays.rostered.has(key)) return !offDays.has(key);
+    return isWorkingDay(key, working) && !(offDays && offDays.has(key));
+};
+
 const keyOf = (value) => new Date(value).toISOString().slice(0, 10);
 
 /**
@@ -190,7 +208,7 @@ const leaveDateKeys = (leaves = [], startKey, endKey, workDays) => {
  */
 const buildDayFlags = ({ leaves = [], holidays = [], startKey, endKey, workDays, offDays }) => {
     const working = workingWeekdays(workDays);
-    const isWorking = (key) => isWorkingDay(key, working) && !(offDays && offDays.has(key));
+    const isWorking = (key) => isWorkingFor(key, working, offDays);
     const flags = new Map();
     const at = (key) => {
         if (!flags.has(key)) flags.set(key, {});
@@ -224,4 +242,4 @@ const buildDayFlags = ({ leaves = [], holidays = [], startKey, endKey, workDays,
     return flags;
 };
 
-module.exports = { DEFAULT_RULES, cleanRules, dayValue, resolveDay, calculateDayPay, dailyMinutesInRange, leaveDateKeys, buildDayFlags, workingWeekdays, isWorkingDay };
+module.exports = { DEFAULT_RULES, cleanRules, dayRateOf, dayValue, resolveDay, calculateDayPay, dailyMinutesInRange, leaveDateKeys, buildDayFlags, workingWeekdays, isWorkingDay, isWorkingFor };

@@ -545,7 +545,7 @@ class TasksService {
 
     /**
      * Stops one running timer and saves its time as project time, both or neither.
-     * Returns its seconds, or null when it was already stopped (a click and a clock-out at the same moment).
+     * Returns { duration, savedSeconds } (savedSeconds is 0 when it was too short to save), or null when it was already stopped (a click and a clock-out at the same moment).
      */
     async closeTimer(timer, endTime, client) {
         if (!client) return prisma.$transaction((tx) => this.closeTimer(timer, endTime, tx));
@@ -555,8 +555,7 @@ class TasksService {
             data: { isRunning: false, endTime, duration }
         });
         if (!count) return null;
-        await recordTimer(timer, endTime, client);
-        return duration;
+        return { duration, savedSeconds: await recordTimer(timer, endTime, client) };
     }
 
     async stopTimer(taskId, employeeId, organizationId) {
@@ -593,8 +592,9 @@ class TasksService {
         }
 
         const now = new Date();
-        const duration = await this.closeTimer(activeTimer, now);
-        if (duration === null) throw badRequest('This timer is already stopped');
+        const closed = await this.closeTimer(activeTimer, now);
+        if (closed === null) throw badRequest('This timer is already stopped');
+        const { duration, savedSeconds } = closed;
         const stopped = { ...activeTimer, isRunning: false, endTime: now, duration };
 
         const totalTrackedSeconds = await this.getTrackedSeconds(activeTimer.taskId);
@@ -613,6 +613,7 @@ class TasksService {
 
         return {
             ...stopped,
+            savedSeconds,
             formattedDuration: this.formatDuration(duration),
             taskTotalTrackedSeconds: totalTrackedSeconds,
             formattedTotalTracked: this.formatDuration(totalTrackedSeconds)
@@ -722,8 +723,9 @@ class TasksService {
         const now = new Date(endTime);
         const stoppedList = [];
         for (const timer of activeTimers) {
-            const duration = await this.closeTimer(timer, now);
-            if (duration === null) continue;
+            const closed = await this.closeTimer(timer, now);
+            if (closed === null) continue;
+            const { duration } = closed;
             stoppedList.push({ ...timer, isRunning: false, endTime: now, duration });
 
             // Emit real-time event

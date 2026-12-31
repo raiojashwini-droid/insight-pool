@@ -396,7 +396,8 @@ class ProjectsService {
             }
 
             return result;
-        });
+        // The save reads a lot after writing: on a remote database the default 5 second limit can cancel it
+        }, { maxWait: 10000, timeout: 30000 });
     }
 
     async deleteProject(id) {

@@ -22,7 +22,7 @@
  */
 
 const { roundMoney } = require('./money');
-const { workingWeekdays, isWorkingDay } = require('./dayPay');
+const { workingWeekdays, isWorkingFor } = require('./dayPay');
 
 const DEFAULT_RULES = Object.freeze({
     pfEmployeeRate: 12,
@@ -68,7 +68,7 @@ const parseList = (value) => {
 };
 
 // How many days of the month the organization works (workDays like "Monday,Tuesday"; holidays are included).
-// offDays: optional Set of "YYYY-MM-DD" weekly offs of one person (from the roster); they are not counted.
+// offDays: optional Set of "YYYY-MM-DD" weekly offs of one person (from the roster). A rostered week is decided by the roster alone (see isWorkingFor).
 const workingDaysInMonth = (month, workDays, offDays) => {
     const [y, m] = String(month).split('-').map(Number);
     if (!y || !m) return 0;
@@ -77,7 +77,7 @@ const workingDaysInMonth = (month, workDays, offDays) => {
     let count = 0;
     for (let d = 1; d <= last; d++) {
         const key = `${month}-${String(d).padStart(2, '0')}`;
-        if (isWorkingDay(key, working) && !(offDays && offDays.has(key))) count++;
+        if (isWorkingFor(key, working, offDays)) count++;
     }
     return count;
 };

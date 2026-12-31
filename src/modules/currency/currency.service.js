@@ -53,23 +53,37 @@ const fetchRates = async (base) => {
     if (!rates || typeof rates !== 'object' || body.result === 'error') {
         fail('The exchange rate service sent an answer we could not read.', 503);
     }
-    return rates;
+    // The currency the rates are measured against. It is the one we asked for only if the URL really uses {BASE}.
+    const answeredBase = String(body.base_code || body.base || '').toUpperCase() || null;
+    return { rates, base: answeredBase };
 };
 
 const getRates = async (from) => {
     let entry = cache.get(from);
     if (!entry || Date.now() - entry.at > CACHE_MS) {
-        entry = { at: Date.now(), rates: await fetchRates(from) };
+        entry = { at: Date.now(), ...(await fetchRates(from)) };
         cache.set(from, entry);
     }
-    return entry.rates;
+    return entry;
 };
 
+// from -> to, worked out from the rates of the answer itself. It does not matter which currency the
+// service measured them against (the one we asked for, or a fixed one such as USD when the URL has no {BASE}):
+// 1 FROM = rates[to] / rates[from].
 const getRate = async (from, to) => {
     if (from === to) return 1;
-    const rates = await getRates(from);
-    const rate = Number(rates[to]);
+    const { rates, base } = await getRates(from);
+    const valueOf = (code) => {
+        const v = Number(rates[code]);
+        if (Number.isFinite(v) && v > 0) return v;
+        // the base currency itself may be left out of the list: it is worth 1
+        if (code === (base || from)) return 1;
+        return NaN;
+    };
+    const rate = valueOf(to) / valueOf(from);
     if (!Number.isFinite(rate) || rate <= 0) fail(`No exchange rate for ${from} to ${to}.`, 503);
+    // Two different currencies are never worth exactly the same: that means the service answered for another base
+    if (rate === 1) fail(`The exchange rate for ${from} to ${to} looks wrong (1 to 1). Check the exchange rate service setup.`, 503);
     return rate;
 };
 
@@ -83,7 +97,7 @@ const supportedFor = async (current) => {
     let fromService = false;
     if (Date.now() - listFailedAt > 60 * 1000) {
         try {
-            const rates = await getRates(current);
+            const { rates } = await getRates(current);
             const listed = Object.keys(rates).map(c => c.toUpperCase()).filter(isSupported);
             if (listed.length > 1) {
                 codes = Array.from(new Set([current, ...listed]));
@@ -177,10 +191,10 @@ const switchCurrency = async (organizationId, to, { expectedRate, admin = {} } =
         const current = await tx.organization.findUnique({ where: { id: organizationId }, select: { currency: true } });
         if (orgCurrency(current) !== from) fail('The currency was changed by someone else. Reload and try again.', 409);
 
-        const employees = await tx.employee.findMany({ where: { organizationId }, select: { id: true, dailyRate: true } });
+        const employees = await tx.employee.findMany({ where: { organizationId }, select: { id: true, dailyRate: true, hourlyRate: true } });
         for (const e of employees) {
-            if (!(e.dailyRate > 0)) continue;
-            await tx.employee.update({ where: { id: e.id }, data: { dailyRate: convert(e.dailyRate) } });
+            if (!(e.dailyRate > 0) && !(e.hourlyRate > 0)) continue;
+            await tx.employee.update({ where: { id: e.id }, data: { dailyRate: convert(e.dailyRate), hourlyRate: convert(e.hourlyRate) } });
             counts.employees++;
         }
 

@@ -7,6 +7,10 @@
  * A day with a company holiday or an approved leave is never taken as an off day (the roster leaves such
  * days empty on purpose, and they must keep their holiday / leave pay).
  *
+ * One source of weekly offs per week: a rostered week is decided by the roster ALONE (the organization's weekly offs
+ * do not count in it, so an off day is never counted twice), a week with no roster is decided by the organization.
+ * That is why the result also remembers which days belong to a rostered week (`rostered`, see isWorkingFor in dayPay).
+ *
  * The result goes to buildDayFlags (offDays) and workingDaysInMonth (offDays), so Monthly Attendance,
  * Payroll, Timesheets and Attendance Correction all see the same weekly offs.
  */
@@ -16,6 +20,17 @@ const { loadHolidays } = require('./holidays');
 
 const keyOf = (value) => new Date(value).toISOString().slice(0, 10);
 const utc = (key) => new Date(`${key}T00:00:00Z`);
+
+/**
+ * The weekly off days of one person (a Set of "YYYY-MM-DD"). `rostered` is the Set of every day, inside the
+ * asked dates, that belongs to a week with a roster: for those days the roster decides, not the organization.
+ */
+class RosterOffs extends Set {
+    constructor(rostered = new Set()) {
+        super();
+        this.rostered = rostered;
+    }
+}
 
 /**
  * Pure part. shifts: [{ employeeId, date }], leaves: [{ employeeId, startDate, endDate }] (approved),
@@ -34,17 +49,19 @@ const computeRosterOffDays = ({ shifts = [], leaves = [], holidayKeys = new Set(
 
     const result = new Map();
     for (const employeeId of employeeIds) {
-        const off = new Set();
+        const off = new RosterOffs();
         for (let monday = mondayOf(startKey); monday <= endKey; monday = addDays(monday, 7)) {
             if (!rosteredWeeks.has(`${employeeId}|${monday}`)) continue;
             for (let i = 0; i < 7; i++) {
                 const day = addDays(monday, i);
                 if (day < startKey || day > endKey) continue;
+                off.rostered.add(day);
                 if (shiftDays.get(employeeId).has(day) || holidayKeys.has(day) || onLeave(employeeId, day)) continue;
                 off.add(day);
             }
         }
-        if (off.size) result.set(employeeId, off);
+        // A person with a rostered week is listed even without an off day: that week must not use the organization's offs
+        if (off.rostered.size) result.set(employeeId, off);
     }
     return result;
 };
@@ -81,4 +98,4 @@ const loadRosterOffDays = async (organizationId, employeeIds = [], startKey, end
     }
 };
 
-module.exports = { computeRosterOffDays, loadRosterOffDays };
+module.exports = { computeRosterOffDays, loadRosterOffDays, RosterOffs };

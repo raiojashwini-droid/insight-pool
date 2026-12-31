@@ -205,7 +205,7 @@ const getMonthlyAttendance = async (organizationId, monthInput, filters = {}, re
         const elapsedWorking = elapsed.length;
         const attended = elapsed.reduce((sum, d) => {
             if (d.status === 'FULL') return sum + 1;
-            if (d.status === 'HALF') return sum + 0.5;
+            if (d.status === 'HALF') return sum + d.value;
             if (d.status === 'LEAVE_PAID') return sum + 1;
             if (d.status === 'HALF_LEAVE_PAID') return sum + 0.5 + Math.min(0.5, d.value - 0.5);
             if (d.status === 'HALF_LEAVE_UNPAID') return sum + Math.min(0.5, d.value);

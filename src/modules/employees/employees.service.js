@@ -1,6 +1,7 @@
 
 const prisma = require('../../config/db');
 const bcrypt = require('bcrypt');
+const { getRange, loadWorkedTime, sumTimes } = require('../../utils/workedTime');
 
 async function resolveEmployeeWorkLocation(data, organizationId) {
     const requestedMode = data.workMode;
@@ -50,10 +51,10 @@ async function resolveEmployeeWorkLocation(data, organizationId) {
  * Get all employees for an organization with optional filtering
  */
 const getEmployees = async (organizationId, filter = {}) => {
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const todayEnd = new Date();
-    todayEnd.setHours(23, 59, 59, 999);
+    // Today by the organization's clock, the same as the dashboard
+    const range = await getRange(organizationId);
+    const todayStart = new Date(range.start);
+    const todayEnd = new Date(range.end - 1);
 
     const employees = await prisma.employee.findMany({
         where: {
@@ -82,7 +83,6 @@ const getEmployees = async (organizationId, filter = {}) => {
             attendance: {
                 where: {
                     OR: [
-                        { date: { gte: todayStart, lte: todayEnd } },
                         { clockIn: { gte: todayStart, lte: todayEnd } },
                         { clockOut: null }
                     ]
@@ -110,51 +110,15 @@ const getEmployees = async (organizationId, filter = {}) => {
         }
     });
 
+    const worked = await loadWorkedTime({
+        organizationId,
+        employeeId: { in: employees.map(emp => emp.id) },
+        range
+    });
+    const toHours = (sec) => Number((sec / 3600).toFixed(2));
+
     return employees.map(emp => {
-        let productiveSec = 0;
-        let unproductiveSec = 0;
-        let activeSec = 0;
-        let idleSec = 0;
-        let manualSec = 0;
-
-        const todayLogs = (emp.activityLogs || []).filter(l => {
-            const t = new Date(l.timestamp);
-            return t >= todayStart && t <= todayEnd;
-        });
-
-        const logsToUse = todayLogs.length > 0 ? todayLogs : (emp.activityLogs || []);
-
-        let loggedActivitySec = 0;
-        logsToUse.forEach(log => {
-            const dur = log.duration || 0;
-            if (log.activityType === 'ACTIVE') activeSec += dur;
-            else if (log.activityType === 'IDLE') idleSec += dur;
-            else if (log.activityType === 'MANUAL') manualSec += dur;
-
-            if (log.productivity === 'PRODUCTIVE') productiveSec += dur;
-            else if (log.productivity === 'UNPRODUCTIVE') unproductiveSec += dur;
-
-            if (dur > 0) loggedActivitySec += dur;
-        });
-
-        let attendanceDuration = 0;
-        const now = Date.now();
-        (emp.attendance || []).forEach(att => {
-            let dur = 0;
-            if (att.duration && att.duration > 0) dur = att.duration;
-            else if (att.clockIn && !att.clockOut) dur = Math.max(0, Math.floor((now - new Date(att.clockIn).getTime()) / 1000));
-            else if (att.clockIn && att.clockOut) dur = Math.max(0, Math.floor((new Date(att.clockOut).getTime() - new Date(att.clockIn).getTime()) / 1000));
-            attendanceDuration += dur;
-        });
-
-        if (attendanceDuration > activeSec) {
-            activeSec = attendanceDuration;
-        }
-
-        const totalWorkSec = activeSec + idleSec + manualSec;
-        const totalWorkHours = Number((totalWorkSec / 3600).toFixed(2));
-        const manualHours = Number((manualSec / 3600).toFixed(2));
-        const computerActivityHours = Number((activeSec / 3600).toFixed(2));
+        const today = worked.get(emp.id)?.total || sumTimes([]);
 
         // Accurate attendance & live presence determination
         const openAttendance = (emp.attendance || []).find(a => a.clockIn && !a.clockOut);
@@ -183,14 +147,6 @@ const getEmployees = async (organizationId, filter = {}) => {
         } else {
             liveStatus = 'offline';
         }
-
-        const productivityScore = loggedActivitySec > 0
-            ? Math.min(100, Math.round((productiveSec / loggedActivitySec) * 100))
-            : 0;
-
-        const utilizationScore = activeSec > 0
-            ? Math.min(100, Math.round((activeSec / Math.max(totalWorkSec, 8 * 3600)) * 100))
-            : 0;
 
         const liveAct = emp.liveActivities?.[0];
         const activeTask = emp.tasks?.[0];
@@ -222,11 +178,18 @@ const getEmployees = async (organizationId, filter = {}) => {
             isOnline,
             isOnBreak,
             isIdle,
-            productivityScore,
-            utilizationScore,
-            totalWorkHours,
-            manualHours,
-            computerActivityHours,
+            productivityScore: today.productivity || 0,
+            // null: no computer data today, shown as "-"
+            utilizationScore: today.utilization,
+            // The day these hours belong to
+            hoursDate: range.today,
+            totalWorkHours: toHours(today.workTime),
+            manualHours: toHours(today.manualTime),
+            computerActivityHours: toHours(today.activeTime),
+            idleHours: toHours(today.idleTime),
+            breakHours: toHours(today.breakTime),
+            productiveHours: toHours(today.productiveTime),
+            unproductiveHours: toHours(today.unproductiveTime),
             activeApp,
             activeWindow: activeWindow || (isOnline ? 'Active Session' : 'No recent activity'),
             location: cleanLoc || 'Remote',

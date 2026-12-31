@@ -3,6 +3,53 @@ const { resolveEmployeePresence } = require('../../utils/presenceStatus');
 const { formatMoney } = require('../../utils/money');
 const { getOrgCurrency } = require('../../utils/orgCurrency');
 const { projectTotals } = require('../../utils/trackedTime');
+const { getRange, loadWorkedTime, sumTimes, hourBuckets } = require('../../utils/workedTime');
+
+const hoursOf = (seconds) => seconds / 3600;
+
+/** One row per person and day, with the same formula as the dashboard and the employee list. */
+const dailySummaries = async (organizationId, startDate, endDate, { teamId, employeeId } = {}) => {
+    const range = await getRange(organizationId, startDate, endDate);
+    const worked = await loadWorkedTime({ organizationId, employeeId, teamId, range });
+    const employees = await prisma.employee.findMany({
+        where: { organizationId, id: { in: [...worked.keys()] } },
+        select: { id: true, fullName: true, team: { select: { name: true } } },
+    });
+
+    return employees.flatMap((employee) => {
+        const { days, openBreakAt } = worked.get(employee.id);
+        return days.filter((day) => day.workTime > 0 || day.breakTime > 0).map((day) => {
+            const { utilization, productivity } = sumTimes([day]);
+            return {
+                id: `${day.ymd}_${employee.id}`,
+                employeeId: employee.id,
+                name: employee.fullName || 'Unknown',
+                team: employee.team?.name || 'General',
+                date: day.ymd,
+                workHours: hoursOf(day.workTime),
+                activeHours: hoursOf(day.activeTime),
+                idleHours: hoursOf(day.idleTime),
+                breakHours: hoursOf(day.breakTime),
+                manualHours: hoursOf(day.manualTime),
+                productiveHours: hoursOf(day.productiveTime),
+                unproductiveHours: hoursOf(day.unproductiveTime),
+                neutralHours: hoursOf(day.neutralTime),
+                taskHours: Object.fromEntries(Object.entries(day.taskSeconds).map(([id, sec]) => [id, hoursOf(sec)])),
+                breakStartedAt: day.ymd === range.today ? openBreakAt : null,
+                intradayBuckets: hourBuckets(day).map((bucket, hour) => ({
+                    name: `${String(hour).padStart(2, '0')}:00`,
+                    active: hoursOf(bucket.active),
+                    idle: hoursOf(bucket.idle),
+                    manual: hoursOf(bucket.manual),
+                    break: hoursOf(bucket.break),
+                })),
+                productivityPct: productivity || 0,
+                // null: no computer data that day
+                utilizationPct: utilization,
+            };
+        });
+    });
+};
 
 const activityService = {
     createActivityLog: async (data) => {
@@ -114,274 +161,19 @@ const activityService = {
         });
     },
 
-    getOrganizationSummary: async (organizationId, startDate, endDate, params = {}) => {
-        const { teamId, employeeId } = params || {};
-        const where = {
-            organizationId,
-        };
-        if (employeeId) {
-            where.employeeId = employeeId;
-        }
-        if (teamId) {
-            where.employee = { teamId };
-        }
-
-        let start = null;
-        let end = null;
-        if (startDate && endDate) {
-            start = new Date(startDate);
-            start.setHours(0, 0, 0, 0);
-            end = new Date(endDate);
-            end.setHours(23, 59, 59, 999);
-
-            where.timestamp = {
-                gte: start,
-                lte: end,
-            };
-        }
-
-        let logs = await prisma.activityLog.findMany({
-            where,
-            include: {
-                employee: {
-                    select: {
-                        id: true,
-                        fullName: true,
-                        team: {
-                            select: { name: true }
-                        }
-                    },
-                },
-            },
-        });
-
-        // Query attendance sessions for date range or live active sessions
-        const attWhere = { organizationId };
-        if (employeeId) {
-            attWhere.employeeId = employeeId;
-        }
-        if (teamId) {
-            attWhere.employee = { teamId };
-        }
-        if (start && end) {
-            attWhere.OR = [
-                { date: { gte: start, lte: end } },
-                { clockIn: { gte: start, lte: end } },
-                { clockOut: null }
-            ];
-        }
-        const attendances = await prisma.attendance.findMany({
-            where: attWhere,
-            include: {
-                employee: {
-                    select: {
-                        id: true,
-                        fullName: true,
-                        team: { select: { name: true } }
-                    }
-                }
-            }
-        });
-
-        // Fallback: If no logs and no attendances on the target date, fetch latest available logs within the same scope
-        if (logs.length === 0 && attendances.length === 0) {
-            const latestWhere = { organizationId };
-            if (employeeId) latestWhere.employeeId = employeeId;
-            if (teamId) latestWhere.employee = { teamId };
-
-            const latestLog = await prisma.activityLog.findFirst({
-                where: latestWhere,
-                orderBy: { timestamp: 'desc' }
-            });
-            if (latestLog) {
-                const latestDateStart = new Date(latestLog.timestamp);
-                latestDateStart.setHours(0, 0, 0, 0);
-                const latestDateEnd = new Date(latestLog.timestamp);
-                latestDateEnd.setHours(23, 59, 59, 999);
-
-                logs = await prisma.activityLog.findMany({
-                    where: {
-                        ...latestWhere,
-                        timestamp: { gte: latestDateStart, lte: latestDateEnd }
-                    },
-                    include: {
-                        employee: {
-                            select: {
-                                id: true,
-                                fullName: true,
-                                team: { select: { name: true } }
-                            }
-                        }
-                    }
-                });
-            }
-        }
-
-        // Group by Date and Employee
-        const summaryMap = {};
-
-        logs.forEach(log => {
-            if (!log.employee) {
-                console.warn(`[ActivityService] Missing employee for log ID ${log.id}`);
-                return;
-            }
-
-            const date = log.timestamp ? log.timestamp.toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
-            const empId = log.employeeId;
-            const key = `${date}_${empId}`;
-
-            if (!summaryMap[key]) {
-                summaryMap[key] = {
-                    id: key,
-                    employeeId: empId,
-                    name: log.employee.fullName || 'Unknown',
-                    team: log.employee.team?.name || 'General',
-                    date: date,
-                    workHours: 0,
-                    activeHours: 0,
-                    idleHours: 0,
-                    breakHours: 0,
-                    manualHours: 0,
-                    productiveHours: 0,
-                    unproductiveHours: 0,
-                    neutralHours: 0,
-                    taskHours: {}, // { taskId: duration }
-                    breakStartedAt: null,
-                    intradayBuckets: Array.from({ length: 24 }, (_, i) => ({
-                        name: `${String(i).padStart(2, '0')}:00`,
-                        active: 0,
-                        idle: 0,
-                        manual: 0,
-                        break: 0
-                    }))
-                };
-            }
-
-            const item = summaryMap[key];
-            const durationHrs = (log.duration || 0) / 3600;
-
-            // Types
-            if (log.activityType === 'ACTIVE') item.activeHours += durationHrs;
-            if (log.activityType === 'IDLE') item.idleHours += durationHrs;
-            if (log.activityType === 'MANUAL') item.manualHours += durationHrs;
-            if (log.activityType === 'BREAK') {
-                item.breakHours += durationHrs;
-                if (log.duration === 0) {
-                    if (!item.breakStartedAt || new Date(log.timestamp) > new Date(item.breakStartedAt)) {
-                        item.breakStartedAt = log.timestamp;
-                    }
-                }
-            }
-
-            // Productivity
-            if (log.productivity === 'PRODUCTIVE') item.productiveHours += durationHrs;
-            if (log.productivity === 'UNPRODUCTIVE') item.unproductiveHours += durationHrs;
-            if (log.productivity === 'NEUTRAL') item.neutralHours += durationHrs;
-            
-            // Task Specific Time
-            if (log.taskId) {
-                if (!item.taskHours[log.taskId]) item.taskHours[log.taskId] = 0;
-                item.taskHours[log.taskId] += durationHrs;
-            }
-
-            // Total Work Hours (Active + Idle + Manual)
-            item.workHours = item.activeHours + item.idleHours + item.manualHours;
-
-            // Hourly bucket
-            const hour = log.timestamp.getHours();
-            if (log.activityType === 'ACTIVE') item.intradayBuckets[hour].active += durationHrs;
-            if (log.activityType === 'IDLE') item.intradayBuckets[hour].idle += durationHrs;
-            if (log.activityType === 'BREAK') item.intradayBuckets[hour].break += durationHrs;
-        });
-
-        // Merge attendance records into summaryMap
-        const now = Date.now();
-        const todayDateStr = new Date().toISOString().split('T')[0];
-        attendances.forEach(att => {
-            if (!att.employee) return;
-            const attDate = att.clockIn ? new Date(att.clockIn).toISOString().split('T')[0] : (att.date ? new Date(att.date).toISOString().split('T')[0] : todayDateStr);
-            const key = `${attDate}_${att.employeeId}`;
-
-            let durSec = 0;
-            if (att.duration && att.duration > 0) durSec = att.duration;
-            else if (att.clockIn && !att.clockOut) durSec = Math.max(0, Math.floor((now - new Date(att.clockIn).getTime()) / 1000));
-            else if (att.clockIn && att.clockOut) durSec = Math.max(0, Math.floor((new Date(att.clockOut).getTime() - new Date(att.clockIn).getTime()) / 1000));
-
-            const durHrs = durSec / 3600;
-
-            if (!summaryMap[key]) {
-                summaryMap[key] = {
-                    id: key,
-                    employeeId: att.employeeId,
-                    name: att.employee.fullName || 'Unknown',
-                    team: att.employee.team?.name || 'General',
-                    date: attDate,
-                    workHours: durHrs,
-                    activeHours: durHrs,
-                    idleHours: 0,
-                    breakHours: 0,
-                    manualHours: 0,
-                    productiveHours: durHrs,
-                    unproductiveHours: 0,
-                    neutralHours: 0,
-                    taskHours: {},
-                    breakStartedAt: null,
-                    intradayBuckets: Array.from({ length: 24 }, (_, i) => ({
-                        name: `${String(i).padStart(2, '0')}:00`,
-                        active: 0,
-                        idle: 0,
-                        manual: 0,
-                        break: 0
-                    }))
-                };
-            } else {
-                const item = summaryMap[key];
-                if (durHrs > item.activeHours) {
-                    const diff = durHrs - item.activeHours;
-                    item.activeHours = durHrs;
-                    item.productiveHours += diff;
-                    item.workHours = item.activeHours + item.idleHours + item.manualHours;
-                }
-            }
-        });
-
-        // Calculate percentages from real tracked data (0 when inactive)
-        return Object.values(summaryMap).map(item => {
-            const productivityPct = item.activeHours > 0
-                ? Math.min(100, Math.round((item.productiveHours / item.activeHours) * 100))
-                : 0;
-
-            let utilizationPct = 0;
-            if (item.workHours > 0) {
-                utilizationPct = Math.min(100, Math.round((item.activeHours / Math.max(item.workHours, 8)) * 100));
-                if (utilizationPct === 0 && item.activeHours > 0) {
-                    utilizationPct = Math.min(100, Math.round((item.activeHours / item.workHours) * 100));
-                }
-            }
-
-            return {
-                ...item,
-                productivityPct,
-                utilizationPct
-            };
-        });
-    },
+    // Without dates this is today
+    getOrganizationSummary: async (organizationId, startDate, endDate, params = {}) =>
+        dailySummaries(organizationId, startDate, endDate, params || {}),
     getEmployeeSummary: async (employeeId, startDate, endDate) => {
+        if (startDate && endDate) {
+            const employee = await prisma.employee.findUnique({ where: { id: employeeId }, select: { organizationId: true } });
+            return employee ? dailySummaries(employee.organizationId, startDate, endDate, { employeeId }) : [];
+        }
+
+        // Without dates: the logs of all time, for the profile page
         const where = {
             employeeId,
         };
-
-        if (startDate && endDate) {
-            const start = new Date(startDate);
-            start.setHours(0, 0, 0, 0);
-            const end = new Date(endDate);
-            end.setHours(23, 59, 59, 999);
-
-            where.timestamp = {
-                gte: start,
-                lte: end,
-            };
-        }
 
         const logs = await prisma.activityLog.findMany({
             where,
