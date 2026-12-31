@@ -116,7 +116,7 @@ const monthsCredited = (year, now = new Date()) => {
 
 /**
  * Balance of every leave type that has a quota, for one employee, one year (Jan - Dec) and one month.
- * Balance = carried forward from earlier years + days credited up to `month` - approved paid leave used.
+ * Balance = days credited up to `month` - approved paid leave used. Nothing is carried forward: each year starts again at its quota.
  * Nothing is stored: it is always worked out from the leave entries.
  */
 const computeItems = ({ quotaMap, leaves, workDays, holidayKeys, year, month, excludeId, gender }) => {
@@ -139,15 +139,12 @@ const computeItems = ({ quotaMap, leaves, workDays, holidayKeys, year, month, ex
 
         const used = sumDays('APPROVED', yearStart, yearEnd);
         const pending = sumDays('PENDING', yearStart, yearEnd);
-        let carried = 0;
-        if (quota.carryForward && year > startYear) {
-            carried = quota.daysPerYear * (year - startYear) - sumDays('APPROVED', `${startYear}-01-01`, `${year - 1}-12-31`);
-        }
-        const balance = carried + credited - used;
+        const carried = 0; // leave left over from an earlier year is not added to the new year
+        const balance = credited - used;
         return {
             leaveType,
             daysPerYear: quota.daysPerYear,
-            carryForward: quota.carryForward,
+            carryForward: false,
             isCustom: Boolean(quota.employeeId),
             carried: round2(carried),
             credited: round2(credited),
@@ -171,7 +168,7 @@ const computeItems = ({ quotaMap, leaves, workDays, holidayKeys, year, month, ex
             leaveType: ANNUAL_TYPE,
             isTotal: true,
             daysPerYear: sum('daysPerYear'),
-            carryForward: groupRow.carryForward,
+            carryForward: false,
             isCustom: Boolean(groupRow.employeeId),
             carried: sum('carried'),
             credited: sum('credited'),

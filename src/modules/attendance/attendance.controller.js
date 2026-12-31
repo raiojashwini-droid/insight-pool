@@ -518,7 +518,7 @@ const attendanceController = {
     lockMonth: async (req, res) => {
         try {
             const organizationId = await getOrganizationId(req);
-            return successResponse(res, await lockService.lock(organizationId, req.body && req.body.month, await actorOf(req)), 'Month locked');
+            return successResponse(res, await lockService.lock(organizationId, req.body && req.body.month, await actorOf(req), req.body && req.body.employeeIds), 'Month locked');
         } catch (error) {
             return errorResponse(res, error.message, error.statusCode || 400);
         }

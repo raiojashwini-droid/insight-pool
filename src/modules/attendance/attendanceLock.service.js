@@ -170,28 +170,58 @@ const attendanceLockService = {
         };
     },
 
-    lock: async (organizationId, month, admin) => {
+    // Lock a finished month for everybody, or only for the people in employeeIds (the others stay live, so a person who
+    // is still waiting for something does not hold the rest back). With a lock already there, employeeIds adds more people to it.
+    lock: async (organizationId, month, admin, employeeIds) => {
         if (!MONTH_RE.test(String(month || ''))) throw fail('Month must be YYYY-MM', 400);
         if (!prisma.attendanceLock) throw fail('Attendance lock is not set up in the database yet', 500);
         if (lastDayOf(month) >= await todayKeyOf(organizationId)) throw fail('The month is not over yet. Lock it after its last day.', 400);
-        if (await isLocked(organizationId, month)) throw fail('This month is already locked', 409);
+        const picked = Array.isArray(employeeIds) && employeeIds.length ? [...new Set(employeeIds.map(String))] : null;
+        const existing = await getLock(organizationId, month);
+        if (existing && !picked) throw fail('This month is already locked', 409);
 
-        // The month as it is now, for everyone (admin view)
+        // The month as it is now, for everyone (admin view). People who are not frozen are calculated live.
         const { getMonthlyAttendance } = require('./monthlyAttendance.service');
         const data = await getMonthlyAttendance(organizationId, month, {}, { role: 'ADMIN' });
 
-        const meta = JSON.stringify({ peopleIds: data.employees.map(e => e.id), holidays: data.holidays, workDays: data.workDays, daysInMonth: data.daysInMonth, startKey: data.startKey, endKey: data.endKey });
-        await prisma.$transaction([
-            prisma.attendanceLock.create({ data: { organizationId, month, meta, lockedById: admin.id || null, lockedByName: admin.name || null } }),
-            ...data.employees.map(e => prisma.attendanceSnapshot.create({
-                data: { organizationId, month, employeeId: e.id, data: JSON.stringify(e) }
-            }))
-        ]);
+        let targets = data.employees;
+        if (picked) {
+            targets = [];
+            for (const id of picked) {
+                const entry = data.employees.find(e => e.id === id);
+                if (!entry) throw fail('A selected person was not found', 404);
+                const state = await personStateOfRow(organizationId, existing, id);
+                if (state === 'LOCKED') throw fail(`${entry.fullName} is already locked`, 409);
+                if (state === 'REOPENED') throw fail(`${entry.fullName} is open for a correction. Lock the person again from their row`, 409);
+                targets.push(entry);
+            }
+        }
+        const snapshots = targets.map(e => prisma.attendanceSnapshot.create({
+            data: { organizationId, month, employeeId: e.id, data: JSON.stringify({ ...e, reopened: false, inLock: true }) }
+        }));
+
+        if (existing) {
+            let meta = {};
+            try { meta = JSON.parse(existing.meta); } catch { meta = {}; }
+            const ids = new Set(Array.isArray(meta.peopleIds) ? meta.peopleIds : []);
+            targets.forEach(e => ids.add(e.id));
+            meta.peopleIds = [...ids];
+            await prisma.$transaction([
+                prisma.attendanceLock.update({ where: { id: existing.id }, data: { meta: JSON.stringify(meta) } }),
+                ...snapshots
+            ]);
+        } else {
+            const meta = JSON.stringify({ peopleIds: targets.map(e => e.id), holidays: data.holidays, workDays: data.workDays, daysInMonth: data.daysInMonth, startKey: data.startKey, endKey: data.endKey });
+            await prisma.$transaction([
+                prisma.attendanceLock.create({ data: { organizationId, month, meta, lockedById: admin.id || null, lockedByName: admin.name || null } }),
+                ...snapshots
+            ]);
+        }
         await createAuditLog({
-            organizationId, userId: admin.id, action: 'Attendance month locked', status: 'Success',
-            metadata: { month, people: data.employees.length }
+            organizationId, userId: admin.id, action: picked ? 'Attendance people locked' : 'Attendance month locked', status: 'Success',
+            metadata: { month, people: targets.length, ...(picked ? { employees: targets.map(e => e.fullName) } : {}) }
         });
-        return { month, locked: true, people: data.employees.length };
+        return { month, locked: true, people: targets.length, partial: !!picked };
     },
 
     unlock: async (organizationId, month, admin, reason) => {
@@ -236,8 +266,13 @@ const attendanceLockService = {
     relockPerson: async (organizationId, month, employeeId, admin) => {
         if (!MONTH_RE.test(String(month || ''))) throw fail('Month must be YYYY-MM', 400);
         const row = await getLock(organizationId, month);
-        if (!row) throw fail('This month is not locked', 404);
-        if ((await personStateOfRow(organizationId, row, employeeId)) !== 'REOPENED') throw fail('This person is not open for correction', 409);
+        const state = await personStateOfRow(organizationId, row, employeeId);
+        if (state === 'LOCKED') throw fail('This person is already locked', 409);
+        // A person who is not frozen yet (the month is open, or the person was not part of the lock): lock this person alone
+        if (state === 'OPEN' || state === 'NOT_IN_LOCK') {
+            await attendanceLockService.lock(organizationId, month, admin, [employeeId]);
+            return { month, employeeId, state: 'LOCKED' };
+        }
         const { getMonthlyAttendance } = require('./monthlyAttendance.service');
         const data = await getMonthlyAttendance(organizationId, month, { employeeId }, { role: 'ADMIN' });
         const entry = data.employees.find(e => e.id === employeeId);

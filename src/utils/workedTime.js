@@ -7,6 +7,9 @@
  *   Manual      = manual entries outside the login time (time inside it is already counted)
  *   Utilisation = Active / (Active + Idle), null when the computer sent no data
  *
+ * Time counts only from clock in to clock out (and for manual entries). What the computer reports
+ * while the person is not clocked in is not counted, the same as in payroll.
+ *
  * A day is midnight to midnight in the organization's time zone. A session that
  * started yesterday counts only from midnight, an open one only up to now.
  */
@@ -123,14 +126,11 @@ const calculateDay = (raw, day) => {
     const cut = (list) => intersect(union(list), [[day.start, day.end]]);
 
     const login = cut(raw.login);
-    const hasLogin = login.length > 0;
     const idleLogs = cut(raw.idle);
     const activeLogs = cut([...raw.productive, ...raw.unproductive, ...raw.neutral]);
-    // Without a login that day the computer's own reports are all there is
-    const present = hasLogin ? login : union([...activeLogs, ...idleLogs]);
 
-    const breaks = hasLogin ? intersect(cut(raw.breaks), login) : [];
-    const atWork = subtract(present, breaks);
+    const breaks = intersect(cut(raw.breaks), login);
+    const atWork = subtract(login, breaks);
     const idle = intersect(idleLogs, atWork);
     const active = subtract(atWork, idle);
     const manual = subtract(cut(raw.manual), atWork);

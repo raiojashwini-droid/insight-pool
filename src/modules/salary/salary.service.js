@@ -194,7 +194,7 @@ const salaryService = {
             employee: { id: person.id, fullName: person.fullName, role: person.role, status: person.status },
             month,
             monthComplete: lastDayOf(month) < todayKey(),
-            attendanceLocked: await require('../attendance/attendanceLock.service').isLocked(organizationId, month),
+            attendanceLocked: (await require('../attendance/attendanceLock.service').personState(organizationId, month, employeeId)) === 'LOCKED',
             record,
             finalized: await findSlip(organizationId, employeeId, month).then(row => !!row)
         };
@@ -206,8 +206,8 @@ const salaryService = {
         if (lastDayOf(month) >= todayKey()) throw fail('The month is not over yet. Finalize it after its last day.', 400);
         if (await findSlip(organizationId, employeeId, month)) throw fail('This payslip is already finalized. Reopen it to change it.', 409);
         const lockState = await require('../attendance/attendanceLock.service').personState(organizationId, month, employeeId);
-        if (lockState === 'OPEN') {
-            throw fail('Lock the attendance of this month first (Time & Attendance > Monthly Attendance > Lock month).', 409);
+        if (lockState === 'OPEN' || lockState === 'NOT_IN_LOCK') {
+            throw fail('Lock the attendance of this person first (Time & Attendance > Monthly Attendance > the lock icon in their row, or Lock month).', 409);
         }
         if (lockState === 'REOPENED') {
             throw fail('This person\'s attendance is open for a correction. Lock the person again first.', 409);
