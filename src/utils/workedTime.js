@@ -161,6 +161,8 @@ const calculateDay = (raw, day) => {
         measuredIdle: hasComputerData ? idleTime : 0,
         reportedTime: seconds(reported) + idleTime,
         intervals: { active, idle, break: breaks, manual },
+        // What the computer reported, for the productivity of a single hour
+        measured: { productive, reported: union([...reported, ...idle]) },
     };
 };
 
@@ -176,9 +178,9 @@ const sumTimes = (items) => {
 };
 
 /** 24 buckets (seconds) of one day of loadWorkedTime, by the hour of the organization's clock. */
-const hourBuckets = (day) => Array.from({ length: 24 }, (_, hour) => {
+const hourBuckets = (day, lists = day.intervals) => Array.from({ length: 24 }, (_, hour) => {
     const slot = [[day.start + hour * 60 * MINUTE, day.start + (hour + 1) * 60 * MINUTE]];
-    return Object.fromEntries(Object.entries(day.intervals).map(([type, list]) => [type, seconds(intersect(list, slot))]));
+    return Object.fromEntries(Object.entries(lists).map(([type, list]) => [type, seconds(intersect(list, slot))]));
 });
 
 const EMPTY = () => ({ login: [], breaks: [], idle: [], productive: [], unproductive: [], neutral: [], manual: [] });

@@ -4,18 +4,21 @@ const prisma = require('../config/db');
  * Approved time, phase and budget figures of projects. Every screen, report and assistant answer takes them from here.
  *   approved      hours an admin approved (the "tracked hours" of the client)
  *   billable      the approved hours the client pays for
- *   pending       hours that are not approved yet (draft, submitted or rejected)
+ *   pending       hours the employee submitted and an admin has not reviewed yet
+ *   draft         hours the employee has not submitted (also approved time that an admin reopened)
+ *   rejected      hours an admin rejected and the employee has not submitted again
  *   phase used    approved hours of the phase / its planned hours
  *   labour cost   approved hours x the hourly cost of the person, saved at approval
  *   budget used   labour cost / budget of the project
  */
 const percent = (part, whole) => (whole > 0 ? Math.round((part / whole) * 100) : null);
-const newCount = () => ({ approvedSeconds: 0, billableSeconds: 0, pendingSeconds: 0 });
+const newCount = () => ({ approvedSeconds: 0, billableSeconds: 0, pendingSeconds: 0, draftSeconds: 0, rejectedSeconds: 0 });
+const NOT_APPROVED = { SUBMITTED: 'pendingSeconds', DRAFT: 'draftSeconds', REJECTED: 'rejectedSeconds' };
 
 const addTo = (count, row) => {
     const seconds = row._sum.duration || 0;
-    if (row.status !== 'APPROVED') count.pendingSeconds += seconds;
-    else {
+    if (NOT_APPROVED[row.status]) count[NOT_APPROVED[row.status]] += seconds;
+    else if (row.status === 'APPROVED') {
         count.approvedSeconds += seconds;
         if (row.billable) count.billableSeconds += seconds;
     }

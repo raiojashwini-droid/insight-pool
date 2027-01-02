@@ -1,4 +1,6 @@
 const prisma = require('../../config/db');
+const { tzOffsetMinutes } = require('../../utils/orgTime');
+const { addDays, buildRange, loadWorkedTime, sumTimes, hourBuckets } = require('../../utils/workedTime');
 
 /**
  * Build date filter for queries
@@ -31,12 +33,12 @@ function resolveBounds(startDate, endDate) {
     return { start, end };
 }
 
-function toDayKey(dateVal) {
-    const d = new Date(dateVal);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
+const hoursOf = (seconds) => Number((seconds / 3600).toFixed(2));
+
+/** "10:05 AM" on the organization's clock */
+function clockText(at, timeZone) {
+    return new Date(new Date(at).getTime() + tzOffsetMinutes(timeZone, new Date(at)) * 60000)
+        .toLocaleTimeString('en-US', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit' });
 }
 
 function parseShiftDurationHours(startTime, endTime) {
@@ -300,6 +302,8 @@ const analyticsService = {
      * - departmentComparison (Team-level hours & productivity comparison)
      * - workloadBalance (Burnout / Overtime / Utilization monitor)
      * - shiftTimeline (Daily employee Gantt-style active/idle/break strip)
+     * Hours come from utils/workedTime, the formula of the cards at the top of the dashboard, so both always agree.
+     * Only appBreakdown is different: it is the time of the apps, not the working time.
      */
     getTimeChampInsights: async (organizationId, options = {}) => {
         const {
@@ -311,8 +315,10 @@ const analyticsService = {
             isEmployeeView = false
         } = options;
 
-        const { start, end } = resolveBounds(startDate, endDate);
-        const nowMs = Date.now();
+        const organization = await prisma.organization.findUnique({ where: { id: organizationId }, select: { timeZone: true } });
+        const timeZone = organization?.timeZone;
+        const range = buildRange(startDate, endDate, timeZone);
+        const selectedDays = Math.max(1, range.days.length);
 
         const toIdFilter = (val) => {
             if (!val) return null;
@@ -359,53 +365,33 @@ const analyticsService = {
             hourlyHeatmap: { hours: HEATMAP_HOURS, rows: [], windowLabel: 'Selected Range' },
             departmentComparison: [],
             workloadBalance: { counts: { overworked: 0, optimal: 0, underutilized: 0, noActivity: 0 }, employees: [], rangeDays: 1 },
-            shiftTimeline: { date: toDayKey(end), hours: TIMELINE_HOURS, rows: [] }
+            shiftTimeline: { date: range.last, hours: TIMELINE_HOURS, rows: [] }
         };
 
-        if (empIds.length === 0) return emptyResult;
-
-        const rangeMs = end.getTime() - start.getTime();
-        const selectedDays = Math.max(1, Math.round(rangeMs / (1000 * 60 * 60 * 24)));
+        if (empIds.length === 0 || range.days.length === 0) return emptyResult;
 
         // Heatmap covers selected range (up to 14 days) or 7-day rolling window when <= 2 days selected
-        const heatmapStart = new Date(selectedDays >= 3 ? start : end);
-        if (selectedDays < 3) {
-            heatmapStart.setDate(heatmapStart.getDate() - 6);
-        } else if (selectedDays > 14) {
-            heatmapStart.setTime(end.getTime());
-            heatmapStart.setDate(heatmapStart.getDate() - 13);
-        }
-        heatmapStart.setHours(0, 0, 0, 0);
+        let heatmapFirst = range.first;
+        if (selectedDays < 3) heatmapFirst = addDays(range.last, -6);
+        else if (selectedDays > 14) heatmapFirst = addDays(range.last, -13);
 
-        const timelineStart = new Date(end);
-        timelineStart.setHours(0, 0, 0, 0);
+        // One load covers the selected days and the days of the heatmap
+        const loadRange = buildRange(heatmapFirst < range.first ? heatmapFirst : range.first, range.last, timeZone);
+        const lastDay = loadRange.days[loadRange.days.length - 1];
+        const inRange = { gte: new Date(range.start), lt: new Date(range.end) };
 
-        const [
-            activityLogs,
-            appUsageLogs,
-            attendances,
-            heatmapLogs,
-            heatmapAttendances
-        ] = await Promise.all([
-            prisma.activityLog.findMany({
-                where: { organizationId, employeeId: { in: empIds }, timestamp: { gte: start, lte: end } },
-                select: { employeeId: true, activityType: true, productivity: true, duration: true, timestamp: true, appWebsite: true }
-            }),
+        const [worked, appUsageLogs, dayAttendances] = await Promise.all([
+            loadWorkedTime({ organizationId, employeeId: { in: empIds }, range: loadRange }),
             prisma.appUsageLog.findMany({
-                where: { organizationId, employeeId: { in: empIds }, timestamp: { gte: start, lte: end } },
+                where: { organizationId, employeeId: { in: empIds }, timestamp: inRange },
                 select: { employeeId: true, appName: true, domain: true, category: true, productivity: true, duration: true }
             }),
             prisma.attendance.findMany({
-                where: { organizationId, employeeId: { in: empIds }, OR: [{ date: { gte: start, lte: end } }, { clockIn: { gte: start, lte: end } }] },
-                select: { employeeId: true, date: true, clockIn: true, clockOut: true, duration: true }
-            }),
-            prisma.activityLog.findMany({
-                where: { organizationId, employeeId: { in: empIds }, timestamp: { gte: heatmapStart, lte: end } },
-                select: { activityType: true, productivity: true, duration: true, timestamp: true }
-            }),
-            prisma.attendance.findMany({
-                where: { organizationId, employeeId: { in: empIds }, OR: [{ date: { gte: heatmapStart, lte: end } }, { clockIn: { gte: heatmapStart, lte: end } }] },
-                select: { clockIn: true, clockOut: true, duration: true }
+                where: {
+                    organizationId, employeeId: { in: empIds },
+                    OR: [{ clockIn: { lt: new Date(lastDay.end) }, clockOut: { gt: new Date(lastDay.start) } }, { clockOut: null }]
+                },
+                select: { employeeId: true, clockIn: true, clockOut: true }
             })
         ]);
 
@@ -439,7 +425,13 @@ const analyticsService = {
         if (appUsageLogs.length > 0) {
             appUsageLogs.forEach((log) => recordAppEntry(log.appName, log.domain, log.category, log.productivity, log.duration || 0));
         } else {
-            activityLogs.forEach((log) => recordAppEntry(log.appWebsite || 'Active Work', '', 'Tracked Activity', log.productivity, log.duration || 0));
+            const activityLogs = await prisma.activityLog.findMany({
+                where: { organizationId, employeeId: { in: empIds }, timestamp: inRange, activityType: 'ACTIVE' },
+                select: { productivity: true, duration: true, appWebsite: true }
+            });
+            // 'Work Session' is the log of the clock-in button, not an app
+            activityLogs.filter((log) => log.appWebsite !== 'Work Session')
+                .forEach((log) => recordAppEntry(log.appWebsite || 'Active Work', '', 'Tracked Activity', log.productivity, log.duration || 0));
         }
 
         const totalAppSec = productiveSec + neutralSec + unproductiveSec;
@@ -467,158 +459,82 @@ const analyticsService = {
         };
 
         // 2. Day x Hour Focus Heatmap
-        const heatmapDays = [];
-        const cursor = new Date(heatmapStart);
-        while (cursor <= end) {
-            const key = toDayKey(cursor);
-            const dayLabel = cursor.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric' });
-            const cells = {};
-            HEATMAP_HOURS.forEach((h) => {
-                cells[h] = { activeSec: 0, productiveSec: 0, idleSec: 0, totalSec: 0 };
+        const heatmapRows = loadRange.days.map((day, index) => {
+            const cells = HEATMAP_HOURS.map(() => ({ active: 0, idle: 0, manual: 0, productive: 0, reported: 0 }));
+            worked.forEach((person) => {
+                const own = person.days[index];
+                if (!own.workTime) return;
+                const time = hourBuckets(own);
+                const measured = hourBuckets(own, own.measured);
+                HEATMAP_HOURS.forEach((h, i) => {
+                    cells[i].active += time[h].active;
+                    cells[i].idle += time[h].idle;
+                    cells[i].manual += time[h].manual;
+                    cells[i].productive += measured[h].productive;
+                    cells[i].reported += measured[h].reported;
+                });
             });
-            heatmapDays.push({ date: key, dayLabel, cells });
-            cursor.setDate(cursor.getDate() + 1);
-        }
-        const dayIndex = new Map(heatmapDays.map((d) => [d.date, d]));
-
-        heatmapLogs.forEach((log) => {
-            const ts = new Date(log.timestamp);
-            const bucket = dayIndex.get(toDayKey(ts));
-            const h = ts.getHours();
-            if (!bucket || !bucket.cells[h]) return;
-            const dur = log.duration || 0;
-            bucket.cells[h].totalSec += dur;
-            if (log.activityType === 'ACTIVE') bucket.cells[h].activeSec += dur;
-            else if (log.activityType === 'IDLE') bucket.cells[h].idleSec += dur;
-            if (log.productivity === 'PRODUCTIVE') bucket.cells[h].productiveSec += dur;
-        });
-
-        heatmapAttendances.forEach((att) => {
-            if (!att.clockIn) return;
-            const attStart = new Date(att.clockIn);
-            const attEnd = att.clockOut ? new Date(att.clockOut) : new Date();
-            const bucket = dayIndex.get(toDayKey(attStart));
-            if (!bucket) return;
-            const sH = attStart.getHours();
-            const eH = Math.min(20, attEnd.getHours());
-            for (let h = Math.max(8, sH); h <= eH; h++) {
-                if (bucket.cells[h] && bucket.cells[h].totalSec === 0) {
-                    const spanEnd = h === eH ? attEnd.getMinutes() * 60 + attEnd.getSeconds() : 3600;
-                    const spanStart = h === sH ? attStart.getMinutes() * 60 + attStart.getSeconds() : 0;
-                    const estSec = Math.max(60, spanEnd - spanStart);
-                    bucket.cells[h].activeSec = estSec;
-                    bucket.cells[h].productiveSec = estSec;
-                    bucket.cells[h].totalSec = estSec;
-                }
-            }
-        });
-
-        const heatmapRows = heatmapDays.map((d) => ({
-            date: d.date,
-            dayLabel: d.dayLabel,
-            cells: HEATMAP_HOURS.map((h) => {
-                const c = d.cells[h];
-                const total = c.totalSec;
-                const prodPct = total > 0 ? Math.round((c.productiveSec / total) * 100) : 0;
-                return {
+            return {
+                date: day.ymd,
+                dayLabel: new Date(`${day.ymd}T00:00:00Z`).toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'short', day: 'numeric' }),
+                cells: HEATMAP_HOURS.map((h, i) => ({
                     hour: h,
                     hourLabel: `${String(h).padStart(2, '0')}:00`,
-                    activeHours: Number((c.activeSec / 3600).toFixed(2)),
-                    productiveHours: Number((c.productiveSec / 3600).toFixed(2)),
-                    idleHours: Number((c.idleSec / 3600).toFixed(2)),
-                    totalHours: Number((total / 3600).toFixed(2)),
-                    productivityPct: prodPct
-                };
-            })
+                    activeHours: hoursOf(cells[i].active),
+                    productiveHours: hoursOf(cells[i].productive),
+                    idleHours: hoursOf(cells[i].idle),
+                    totalHours: hoursOf(cells[i].active + cells[i].idle + cells[i].manual),
+                    // null: the computer sent no data in this hour
+                    productivityPct: cells[i].reported > 0 ? Math.round((cells[i].productive / cells[i].reported) * 100) : null
+                }))
+            };
+        }).filter((row) => row.date >= heatmapFirst);
+
+        // 3. Per-Employee totals of the selected days (powers Department Comparison + Workload Balance)
+        const people = scopedEmployees.map((emp) => ({
+            id: emp.id,
+            name: emp.fullName,
+            teamId: emp.teamId || 'unassigned',
+            teamName: emp.team?.name || 'Unassigned',
+            total: sumTimes((worked.get(emp.id)?.days || []).filter((day) => day.ymd >= range.first)),
+            dailyShiftHours: parseShiftDurationHours(emp.shifts?.[0]?.startTime, emp.shifts?.[0]?.endTime)
         }));
-
-        // 3. Per-Employee Aggregation (powers Department Comparison + Workload Balance)
-        const empStatsMap = new Map();
-        scopedEmployees.forEach((emp) => {
-            empStatsMap.set(emp.id, {
-                id: emp.id,
-                name: emp.fullName,
-                teamId: emp.teamId || 'unassigned',
-                teamName: emp.team?.name || 'Unassigned',
-                productiveSec: 0,
-                unproductiveSec: 0,
-                neutralSec: 0,
-                activeSec: 0,
-                idleSec: 0,
-                attendanceSec: 0,
-                dailyShiftHours: parseShiftDurationHours(emp.shifts?.[0]?.startTime, emp.shifts?.[0]?.endTime)
-            });
-        });
-
-        activityLogs.forEach((log) => {
-            const st = empStatsMap.get(log.employeeId);
-            if (!st) return;
-            const dur = log.duration || 0;
-            if (log.productivity === 'PRODUCTIVE') st.productiveSec += dur;
-            else if (log.productivity === 'UNPRODUCTIVE') st.unproductiveSec += dur;
-            else st.neutralSec += dur;
-            if (log.activityType === 'ACTIVE') st.activeSec += dur;
-            else if (log.activityType === 'IDLE') st.idleSec += dur;
-        });
-
-        attendances.forEach((att) => {
-            const st = empStatsMap.get(att.employeeId);
-            if (!st) return;
-            st.attendanceSec += computeAttendanceSeconds(att, nowMs);
-        });
 
         // Department / Team Comparison (empty for Employee view)
         let departmentComparison = [];
         if (!isEmployeeView) {
             const deptMap = new Map();
-            empStatsMap.forEach((st) => {
-                if (!deptMap.has(st.teamId)) {
-                    deptMap.set(st.teamId, {
-                        id: st.teamId,
-                        name: st.teamName,
-                        memberCount: 0,
-                        productiveSec: 0,
-                        unproductiveSec: 0,
-                        neutralSec: 0,
-                        workedSec: 0
-                    });
-                }
-                const d = deptMap.get(st.teamId);
-                d.memberCount += 1;
-                const logTotal = st.productiveSec + st.unproductiveSec + st.neutralSec;
-                const effectiveProdSec = Math.max(st.productiveSec, st.attendanceSec > logTotal ? st.attendanceSec - st.unproductiveSec - st.neutralSec : st.productiveSec);
-                d.productiveSec += effectiveProdSec;
-                d.unproductiveSec += st.unproductiveSec;
-                d.neutralSec += st.neutralSec;
-                d.workedSec += Math.max(logTotal, st.attendanceSec);
+            people.forEach((person) => {
+                if (!deptMap.has(person.teamId)) deptMap.set(person.teamId, { id: person.teamId, name: person.teamName, totals: [] });
+                deptMap.get(person.teamId).totals.push(person.total);
             });
 
             departmentComparison = Array.from(deptMap.values())
-                .map((d) => {
-                    const totalCat = d.productiveSec + d.unproductiveSec + d.neutralSec;
-                    const productivityPct = totalCat > 0 ? Math.round((d.productiveSec / totalCat) * 100) : 0;
+                .map(({ id, name, totals }) => {
+                    const total = sumTimes(totals);
                     return {
-                        id: d.id,
-                        name: d.name,
-                        memberCount: d.memberCount,
-                        productiveHours: Number((d.productiveSec / 3600).toFixed(2)),
-                        unproductiveHours: Number((d.unproductiveSec / 3600).toFixed(2)),
-                        neutralHours: Number((d.neutralSec / 3600).toFixed(2)),
-                        totalHours: Number((d.workedSec / 3600).toFixed(2)),
-                        productivityPct
+                        id,
+                        name,
+                        memberCount: totals.length,
+                        productiveHours: hoursOf(total.productiveTime),
+                        unproductiveHours: hoursOf(total.unproductiveTime),
+                        neutralHours: hoursOf(total.neutralTime),
+                        manualHours: hoursOf(total.manualTime),
+                        totalHours: hoursOf(total.workTime),
+                        // null: no computer data
+                        productivityPct: total.productivity
                     };
                 })
-                .sort((a, b) => b.totalHours - a.totalHours || b.productivityPct - a.productivityPct);
+                .sort((a, b) => b.totalHours - a.totalHours || (b.productivityPct || 0) - (a.productivityPct || 0));
         }
 
         // 4. Workload / Burnout Balance Monitor
         const workloadCounts = { overworked: 0, optimal: 0, underutilized: 0, noActivity: 0 };
         const workloadEmployees = [];
 
-        empStatsMap.forEach((st) => {
+        people.forEach((st) => {
             const targetHours = Number((st.dailyShiftHours * selectedDays).toFixed(1));
-            const loggedSec = Math.max(st.activeSec + st.idleSec, st.attendanceSec);
-            const loggedHours = Number((loggedSec / 3600).toFixed(2));
+            const loggedHours = hoursOf(st.total.workTime);
             const ratioPct = targetHours > 0 ? Math.round((loggedHours / targetHours) * 100) : 0;
 
             let category = 'noActivity';
@@ -641,56 +557,22 @@ const analyticsService = {
 
         workloadEmployees.sort((a, b) => b.utilizationPct - a.utilizationPct || b.loggedHours - a.loggedHours);
 
-        // 5. Daily Employee Activity Timeline Strip (for endDate)
-        const dayKeyTarget = toDayKey(timelineStart);
-        const dayAttendances = attendances.filter((a) => toDayKey(a.clockIn || a.date) === dayKeyTarget);
-        const dayLogs = activityLogs.filter((l) => toDayKey(l.timestamp) === dayKeyTarget);
-
+        // 5. Daily Employee Activity Timeline Strip (for the last selected day)
         const timelineRows = scopedEmployees.slice(0, 12).map((emp) => {
-            const empDayAtts = dayAttendances.filter((a) => a.employeeId === emp.id);
-            const empDayLogs = dayLogs.filter((l) => l.employeeId === emp.id);
+            const own = worked.get(emp.id)?.days[loadRange.days.length - 1];
+            const buckets = own ? hourBuckets(own) : null;
 
-            const slotsMap = {};
-            TIMELINE_HOURS.forEach((h) => {
-                slotsMap[h] = { activeSec: 0, idleSec: 0, breakSec: 0 };
-            });
-
-            empDayLogs.forEach((l) => {
-                const h = new Date(l.timestamp).getHours();
-                if (!slotsMap[h]) return;
-                const dur = l.duration || 0;
-                if (l.activityType === 'IDLE') slotsMap[h].idleSec += dur;
-                else if (l.activityType === 'BREAK') slotsMap[h].breakSec += dur;
-                else slotsMap[h].activeSec += dur;
-            });
-
-            empDayAtts.forEach((att) => {
-                if (!att.clockIn) return;
-                const cIn = new Date(att.clockIn);
-                const cOut = att.clockOut ? new Date(att.clockOut) : new Date();
-                const sH = cIn.getHours();
-                const eH = Math.min(21, cOut.getHours());
-                for (let h = Math.max(8, sH); h <= eH; h++) {
-                    if (slotsMap[h] && slotsMap[h].activeSec === 0 && slotsMap[h].idleSec === 0 && slotsMap[h].breakSec === 0) {
-                        const spanEnd = h === eH ? cOut.getMinutes() * 60 + cOut.getSeconds() : 3600;
-                        const spanStart = h === sH ? cIn.getMinutes() * 60 + cIn.getSeconds() : 0;
-                        slotsMap[h].activeSec = Math.max(60, spanEnd - spanStart);
-                    }
-                }
-            });
-
-            const totalSec = empDayAtts.reduce((acc, a) => acc + computeAttendanceSeconds(a, nowMs), 0)
-                || empDayLogs.reduce((acc, l) => acc + (l.duration || 0), 0);
-
-            const firstIn = empDayAtts.length > 0
-                ? new Date(Math.min(...empDayAtts.map((a) => new Date(a.clockIn).getTime())))
-                : null;
-            const lastOutAtt = empDayAtts.find((a) => !a.clockOut)
-                ? null
-                : (empDayAtts.length > 0 ? new Date(Math.max(...empDayAtts.filter((a) => a.clockOut).map((a) => new Date(a.clockOut).getTime()))) : null);
+            const rows = dayAttendances.filter((a) => a.employeeId === emp.id)
+                .sort((a, b) => new Date(a.clockIn) - new Date(b.clockIn));
+            // Only the latest open session counts, as in the hours
+            const latestOpen = rows.filter((a) => !a.clockOut).pop();
+            const open = latestOpen && new Date(latestOpen.clockIn).getTime() < lastDay.end ? latestOpen : null;
+            const sessions = rows.filter((a) => a.clockOut || a === open);
+            const lastOut = Math.max(...sessions.filter((a) => a.clockOut).map((a) => new Date(a.clockOut).getTime()));
 
             const slots = TIMELINE_HOURS.map((h) => {
-                const s = slotsMap[h];
+                const b = buckets ? buckets[h] : { active: 0, idle: 0, break: 0, manual: 0 };
+                const s = { activeSec: b.active + b.manual, idleSec: b.idle, breakSec: b.break };
                 const tot = s.activeSec + s.idleSec + s.breakSec;
                 let status = 'none';
                 if (tot > 0) {
@@ -712,9 +594,9 @@ const analyticsService = {
                 id: emp.id,
                 name: emp.fullName,
                 team: emp.team?.name || 'Unassigned',
-                clockIn: firstIn ? firstIn.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null,
-                clockOut: lastOutAtt ? lastOutAtt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : (firstIn ? 'Live' : null),
-                totalHours: Number((totalSec / 3600).toFixed(2)),
+                clockIn: sessions.length ? clockText(sessions[0].clockIn, timeZone) : null,
+                clockOut: open ? 'Live' : (sessions.length ? clockText(lastOut, timeZone) : null),
+                totalHours: hoursOf(own?.workTime || 0),
                 slots
             };
         }).sort((a, b) => b.totalHours - a.totalHours);
@@ -733,7 +615,7 @@ const analyticsService = {
                 rangeDays: selectedDays
             },
             shiftTimeline: {
-                date: dayKeyTarget,
+                date: range.last,
                 hours: TIMELINE_HOURS,
                 rows: timelineRows
             }
